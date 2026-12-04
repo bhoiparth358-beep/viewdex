@@ -1,42 +1,76 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
 
-class SlideParagraphItem {
+/// Represents a styled text run inside a PowerPoint paragraph.
+class SlideTextRun {
   final String text;
-  final int level;
   final bool isBold;
   final bool isItalic;
-  final TextAlign alignment;
+  final bool isUnderline;
+  final Color? color;
   final double? fontSize;
-  final bool isSubtitle;
 
-  const SlideParagraphItem({
+  const SlideTextRun({
     required this.text,
-    this.level = 0,
     this.isBold = false,
     this.isItalic = false,
-    this.alignment = TextAlign.start,
+    this.isUnderline = false,
+    this.color,
     this.fontSize,
-    this.isSubtitle = false,
   });
 }
 
+/// Represents a single paragraph in a slide.
+class SlideParagraphItem {
+  final List<SlideTextRun> runs;
+  final int level;
+  final TextAlign alignment;
+  final bool isTitle;
+
+  const SlideParagraphItem({
+    required this.runs,
+    this.level = 0,
+    this.alignment = TextAlign.start,
+    this.isTitle = false,
+  });
+
+  String get fullText => runs.map((r) => r.text).join();
+  bool get isEmpty => fullText.trim().isEmpty;
+}
+
+/// Represents an embedded image inside a slide.
+class SlideImageItem {
+  final Uint8List bytes;
+  final String name;
+
+  const SlideImageItem({
+    required this.bytes,
+    this.name = 'image',
+  });
+}
+
+/// Represents a formatted table in a slide.
 class SlideTableItem {
   final List<List<String>> rows;
 
   const SlideTableItem({required this.rows});
+
+  bool get isEmpty => rows.isEmpty;
 }
 
+/// Holds all parsed content for an individual PowerPoint slide.
 class SlideData {
   final int slideIndex;
   final String? title;
-  final List<dynamic> items; // SlideParagraphItem or SlideTableItem
+  final List<dynamic> items; // SlideParagraphItem, SlideImageItem, or SlideTableItem
 
   const SlideData({
     required this.slideIndex,
@@ -44,7 +78,17 @@ class SlideData {
     required this.items,
   });
 
-  bool get isEmpty => (title == null || title!.trim().isEmpty) && items.isEmpty;
+  bool get isEmpty =>
+      (title == null || title!.trim().isEmpty) && items.isEmpty;
+
+  List<SlideImageItem> get images =>
+      items.whereType<SlideImageItem>().toList();
+
+  List<SlideParagraphItem> get paragraphs =>
+      items.whereType<SlideParagraphItem>().toList();
+
+  List<SlideTableItem> get tables =>
+      items.whereType<SlideTableItem>().toList();
 }
 
 class PptxViewerScreen extends StatefulWidget {
@@ -85,6 +129,10 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
     super.dispose();
   }
 
+  // ==========================================
+  // PPTX Loading & OpenXML Parsing
+  // ==========================================
+
   Future<void> _loadPresentation() async {
     setState(() {
       _isLoading = true;
@@ -106,20 +154,33 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
       final ext = p.extension(widget.filePath).toLowerCase();
       final bytes = await file.readAsBytes();
 
-      // Check ZIP header
-      if (bytes.length < 4 ||
-          bytes[0] != 0x50 ||
-          bytes[1] != 0x4B ||
-          bytes[2] != 0x03 ||
-          bytes[3] != 0x04) {
-        if (ext == '.ppt') {
+      // Check ZIP magic header (PK\x03\x04) vs OLE2 binary (.ppt) header
+      final isZip = bytes.length >= 4 &&
+          bytes[0] == 0x50 &&
+          bytes[1] == 0x4B &&
+          bytes[2] == 0x03 &&
+          bytes[3] == 0x04;
+      final isOle2 = bytes.length >= 8 &&
+          bytes[0] == 0xD0 &&
+          bytes[1] == 0xCF &&
+          bytes[2] == 0x11 &&
+          bytes[3] == 0xE0;
+
+      if (!isZip && (ext == '.ppt' || isOle2)) {
+        final legacySlides = _parseLegacyBinaryPpt(bytes);
+        if (legacySlides.isNotEmpty) {
           setState(() {
+            _slides = legacySlides;
             _isLoading = false;
-            _errorMessage =
-                'Legacy binary PowerPoint (.ppt) format is not supported in the built-in viewer. Please convert to .pptx or open in an external office app.';
           });
           return;
         }
+        setState(() {
+          _isLoading = false;
+          _errorMessage =
+              'Legacy binary PowerPoint (.ppt) format could not be decoded in the built-in viewer. You can open it in an external office app.';
+        });
+        return;
       }
 
       Archive archive;
@@ -134,7 +195,7 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
         return;
       }
 
-      // 1. Find slide order from ppt/presentation.xml and relationships
+      // 1. Extract slide paths in correct natural order
       final slidePaths = _extractSlidePaths(archive);
 
       if (slidePaths.isEmpty) {
@@ -145,13 +206,22 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
         return;
       }
 
-      // 2. Parse each slide XML
+      // 2. Parse each slide XML along with its embedded media & diagrams
       final List<SlideData> parsedSlides = [];
       int currentNumber = 1;
+
       for (final slidePath in slidePaths) {
         final slideXml = _findArchiveFileContent(archive, slidePath);
         if (slideXml != null) {
-          final slide = _parseSlideXml(slideXml, currentNumber);
+          final imageRels = _extractSlideImageRels(archive, slidePath);
+          final diagramPaths = _extractSlideDiagramPaths(archive, slidePath);
+          final slide = _parseSlideXml(
+            archive,
+            slideXml,
+            currentNumber,
+            imageRels,
+            diagramPaths: diagramPaths,
+          );
           parsedSlides.add(slide);
         } else {
           parsedSlides.add(
@@ -174,6 +244,286 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
     }
   }
 
+  // ==========================================
+  // Legacy Binary PPT (.ppt / OLE2) Extractor
+  // ==========================================
+
+  static int _u16LE(Uint8List b, int offset) =>
+      b[offset] | (b[offset + 1] << 8);
+
+  static int _u32LE(Uint8List b, int offset) =>
+      b[offset] |
+      (b[offset + 1] << 8) |
+      (b[offset + 2] << 16) |
+      (b[offset + 3] << 24);
+
+  /// Extracts the "PowerPoint Document" stream from an OLE2 Compound Binary file.
+  Uint8List? _readOle2PptDocument(Uint8List bytes) {
+    if (bytes.length < 512) return null;
+    if (bytes[0] != 0xD0 ||
+        bytes[1] != 0xCF ||
+        bytes[2] != 0x11 ||
+        bytes[3] != 0xE0) {
+      return null;
+    }
+
+    final sectorShift = _u16LE(bytes, 30);
+    if (sectorShift < 7 || sectorShift > 16) return null;
+    final sectorSize = 1 << sectorShift;
+    final firstDirSector = _u32LE(bytes, 48);
+    final firstDifatSector = _u32LE(bytes, 68);
+    final numDifatSectors = _u32LE(bytes, 72);
+
+    final fatSectorIds = <int>[];
+    for (int i = 0; i < 109; i++) {
+      final secId = _u32LE(bytes, 76 + i * 4);
+      if (secId >= 0 && secId < 0xFFFFFFFA) {
+        fatSectorIds.add(secId);
+      }
+    }
+
+    int difatSec = firstDifatSector;
+    final maxSectors = bytes.length ~/ sectorSize;
+    int difatSteps = 0;
+    while (numDifatSectors > 0 &&
+        difatSec >= 0 &&
+        difatSec < 0xFFFFFFFA &&
+        difatSteps < maxSectors) {
+      difatSteps++;
+      final difatOff = (difatSec + 1) * sectorSize;
+      if (difatOff < 512 || difatOff + sectorSize > bytes.length) break;
+      final perSector = (sectorSize - 4) ~/ 4;
+      for (int i = 0; i < perSector; i++) {
+        final secId = _u32LE(bytes, difatOff + i * 4);
+        if (secId >= 0 && secId < 0xFFFFFFFA) {
+          fatSectorIds.add(secId);
+        }
+      }
+      difatSec = _u32LE(bytes, difatOff + sectorSize - 4);
+    }
+
+    final fat = <int>[];
+    for (final fatSec in fatSectorIds) {
+      final secOff = (fatSec + 1) * sectorSize;
+      if (secOff < 512 || secOff + sectorSize > bytes.length) continue;
+      final entries = sectorSize ~/ 4;
+      for (int i = 0; i < entries; i++) {
+        fat.add(_u32LE(bytes, secOff + i * 4));
+      }
+    }
+
+    Uint8List readChain(int startSec, [int? expectedSize]) {
+      final builder = BytesBuilder(copy: false);
+      final visited = <int>{};
+      int sec = startSec;
+      while (sec >= 0 &&
+          sec < fat.length &&
+          visited.add(sec) &&
+          visited.length <= fat.length) {
+        final off = (sec + 1) * sectorSize;
+        if (off < 512 || off + sectorSize > bytes.length) break;
+        builder.add(bytes.sublist(off, off + sectorSize));
+        if (expectedSize != null && builder.length >= expectedSize) break;
+        sec = fat[sec];
+      }
+      final raw = builder.takeBytes();
+      if (expectedSize != null && raw.length > expectedSize) {
+        return Uint8List.sublistView(raw, 0, expectedSize);
+      }
+      return raw;
+    }
+
+    final dirBytes = readChain(firstDirSector);
+    for (int off = 0; off + 128 <= dirBytes.length; off += 128) {
+      final objType = dirBytes[off + 66];
+      final nameLen = _u16LE(dirBytes, off + 64);
+      if (objType == 2 && nameLen >= 2 && nameLen <= 64) {
+        final units = <int>[];
+        for (int j = 0; j + 1 < nameLen - 2; j += 2) {
+          units.add(_u16LE(dirBytes, off + j));
+        }
+        final entryName = String.fromCharCodes(units).trim();
+        if (entryName == 'PowerPoint Document') {
+          final startSec = _u32LE(dirBytes, off + 116);
+          final streamSize = _u32LE(dirBytes, off + 120);
+          if (streamSize > 0) {
+            return readChain(startSec, streamSize);
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  String _cleanLegacyPptString(String raw) {
+    return raw.replaceAll(RegExp(r'[\x00-\x08\x0C\x0E-\x1F]'), '').trim();
+  }
+
+  String _decodeUtf16LE(Uint8List b, int start, int length) {
+    final end = (start + length).clamp(0, b.length);
+    final codeUnits = <int>[];
+    for (int i = start; i + 1 < end; i += 2) {
+      codeUnits.add(b[i] | (b[i + 1] << 8));
+    }
+    return String.fromCharCodes(codeUnits);
+  }
+
+  /// Parses slide text records from a legacy binary .ppt file.
+  List<SlideData> _parseLegacyBinaryPpt(Uint8List bytes) {
+    final pptStream = _readOle2PptDocument(bytes);
+    if (pptStream == null || pptStream.length < 8) return [];
+
+    List<_LegacySlideBucket> docSlides = [];
+    final List<_LegacySlideBucket> containerSlides = [];
+
+    void addTextToBucket(
+      _LegacySlideBucket bucket,
+      String text,
+      int textType,
+    ) {
+      final normalized = text.replaceAll('\r', '\n').replaceAll('\u000B', '\n');
+      final lines = normalized
+          .split('\n')
+          .map(_cleanLegacyPptString)
+          .where((l) => l.isNotEmpty)
+          .toList();
+      if (lines.isEmpty) return;
+
+      final isTitleType = textType == 0 || textType == 6;
+      if (isTitleType && bucket.title == null) {
+        bucket.title = lines.first;
+        for (final extra in lines.skip(1)) {
+          bucket.addParagraph(extra);
+        }
+      } else {
+        for (final line in lines) {
+          bucket.addParagraph(line);
+        }
+      }
+    }
+
+    void walkSlideListWithText(int start, int end, List<_LegacySlideBucket> out) {
+      int pos = start;
+      int currentTextType = 1;
+      while (pos + 8 <= end) {
+        final recType = _u16LE(pptStream, pos + 2);
+        final recLen = _u32LE(pptStream, pos + 4);
+        final bodyStart = pos + 8;
+        final bodyEnd = (bodyStart + recLen).clamp(bodyStart, end);
+
+        if (recType == 1011) {
+          // SlidePersistAtom: starts a new slide entry
+          out.add(_LegacySlideBucket());
+          currentTextType = 1;
+        } else if (recType == 3999 && bodyStart + 4 <= bodyEnd) {
+          // TextHeaderAtom
+          currentTextType = _u32LE(pptStream, bodyStart);
+        } else if (recType == 4000 && out.isNotEmpty) {
+          // TextCharsAtom (UTF-16LE)
+          addTextToBucket(
+            out.last,
+            _decodeUtf16LE(pptStream, bodyStart, bodyEnd - bodyStart),
+            currentTextType,
+          );
+        } else if (recType == 4008 && out.isNotEmpty) {
+          // TextBytesAtom (Latin-1)
+          addTextToBucket(
+            out.last,
+            latin1.decode(
+              Uint8List.sublistView(pptStream, bodyStart, bodyEnd),
+              allowInvalid: true,
+            ),
+            currentTextType,
+          );
+        }
+
+        if (bodyEnd <= pos) break;
+        pos = bodyEnd;
+      }
+    }
+
+    void walkRecords(
+      int start,
+      int end,
+      _LegacySlideBucket? currentSlide, {
+      bool inDocument = false,
+    }) {
+      int pos = start;
+      int currentTextType = 1;
+      while (pos + 8 <= end) {
+        final verInst = _u16LE(pptStream, pos);
+        final recVer = verInst & 0x0F;
+        final recInst = (verInst >> 4) & 0x0FFF;
+        final recType = _u16LE(pptStream, pos + 2);
+        final recLen = _u32LE(pptStream, pos + 4);
+        final bodyStart = pos + 8;
+        final bodyEnd = (bodyStart + recLen).clamp(bodyStart, end);
+
+        if (recVer == 0x0F) {
+          if (recType == 1000) {
+            // DocumentContainer: keep the latest DocumentContainer's SlideListWithText
+            docSlides = [];
+            walkRecords(bodyStart, bodyEnd, null, inDocument: true);
+          } else if (recType == 4080 && inDocument && recInst == 0) {
+            // SlideListWithText (instance 0 = actual slides, not masters/notes)
+            walkSlideListWithText(bodyStart, bodyEnd, docSlides);
+          } else if (recType == 1006) {
+            // SlideContainer
+            final bucket = _LegacySlideBucket();
+            walkRecords(bodyStart, bodyEnd, bucket);
+            if (!bucket.isEmpty) containerSlides.add(bucket);
+          } else if (recType == 1016 || recType == 1008 || recType == 1010) {
+            // Skip MainMaster, Notes, and Handout containers
+          } else {
+            walkRecords(bodyStart, bodyEnd, currentSlide, inDocument: inDocument);
+          }
+        } else if (currentSlide != null) {
+          if (recType == 3999 && bodyStart + 4 <= bodyEnd) {
+            currentTextType = _u32LE(pptStream, bodyStart);
+          } else if (recType == 4000) {
+            addTextToBucket(
+              currentSlide,
+              _decodeUtf16LE(pptStream, bodyStart, bodyEnd - bodyStart),
+              currentTextType,
+            );
+          } else if (recType == 4008) {
+            addTextToBucket(
+              currentSlide,
+              latin1.decode(
+                Uint8List.sublistView(pptStream, bodyStart, bodyEnd),
+                allowInvalid: true,
+              ),
+              currentTextType,
+            );
+          }
+        }
+
+        if (bodyEnd <= pos) break;
+        pos = bodyEnd;
+      }
+    }
+
+    walkRecords(0, pptStream.length, null);
+
+    // Prefer SlideListWithText if it contains text; supplement/fallback to SlideContainers
+    final chosen = docSlides.any((s) => !s.isEmpty)
+        ? docSlides
+        : containerSlides;
+
+    final List<SlideData> result = [];
+    for (int i = 0; i < chosen.length; i++) {
+      final bucket = chosen[i];
+      if (bucket.isEmpty && chosen.length > 1) continue;
+      result.add(SlideData(
+        slideIndex: result.length + 1,
+        title: bucket.title,
+        items: bucket.paragraphs,
+      ));
+    }
+    return result;
+  }
+
+  /// Extracts the sequence of slide XML paths inside the archive.
   List<String> _extractSlidePaths(Archive archive) {
     final List<String> paths = [];
 
@@ -181,19 +531,28 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
     final Map<String, String> rels = {};
     final relsXml =
         _findArchiveFileContent(archive, 'ppt/_rels/presentation.xml.rels') ??
-        _findArchiveFileContent(archive, 'ppt/_rels/Presentation.xml.rels');
+        _findArchiveFileContent(archive, 'ppt/_rels/Presentation.xml.rels') ??
+        _findArchiveFileContent(archive, '_rels/presentation.xml.rels');
 
     if (relsXml != null) {
-      final relMatches = RegExp(r'<Relationship\b([^>]*)/?>').allMatches(relsXml);
+      final relMatches =
+          RegExp(r'<Relationship\b([^>]*)/?>', caseSensitive: false)
+              .allMatches(relsXml);
       for (final rm in relMatches) {
         final attrs = rm.group(1) ?? '';
-        final idMatch = RegExp(r'Id="([^"]*)"').firstMatch(attrs);
-        final targetMatch = RegExp(r'Target="([^"]*)"').firstMatch(attrs);
+        final idMatch = RegExp(r"""Id=["']([^"']*)["']""", caseSensitive: false)
+            .firstMatch(attrs);
+        final targetMatch =
+            RegExp(r"""Target=["']([^"']*)["']""", caseSensitive: false)
+                .firstMatch(attrs);
         if (idMatch != null && targetMatch != null) {
           String target = targetMatch.group(1)!.replaceAll('\\', '/');
-          if (target.startsWith('/')) target = target.substring(1);
-          if (!target.toLowerCase().startsWith('ppt/')) {
-            target = 'ppt/$target';
+          if (target.startsWith('/')) {
+            target = p.posix.normalize(target.substring(1));
+          } else {
+            target = target.toLowerCase().startsWith('ppt/')
+                ? p.posix.normalize(target)
+                : p.posix.normalize('ppt/$target');
           }
           rels[idMatch.group(1)!] = target;
         }
@@ -206,10 +565,15 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
         _findArchiveFileContent(archive, 'ppt/Presentation.xml');
 
     if (presentationXml != null) {
-      final sldIdMatches = RegExp(r'<p:sldId\b([^>]*)/?>').allMatches(presentationXml);
+      final sldIdMatches =
+          RegExp(r'<p:sldId\b([^>]*)/?>', caseSensitive: false)
+              .allMatches(presentationXml);
       for (final sm in sldIdMatches) {
         final attrs = sm.group(1) ?? '';
-        final rIdMatch = RegExp(r'r:id="([^"]*)"').firstMatch(attrs);
+        final rIdMatch = RegExp(
+          r"""(?:r:id|id)=["']([^"']*)["']""",
+          caseSensitive: false,
+        ).firstMatch(attrs);
         if (rIdMatch != null) {
           final rId = rIdMatch.group(1)!;
           if (rels.containsKey(rId)) {
@@ -219,12 +583,13 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
       }
     }
 
-    // Fallback: search all files matching ppt/slides/slide*.xml and sort naturally
+    // Fallback: search all files matching slide*.xml and sort naturally
     if (paths.isEmpty) {
       final List<MapEntry<int, String>> fallbackList = [];
       for (final entry in archive) {
         final norm = entry.name.replaceAll('\\', '/');
-        final match = RegExp(r'^ppt/slides/slide(\d+)\.xml$', caseSensitive: false).firstMatch(norm);
+        final match = RegExp(r'(?:^|/)slide(\d+)\.xml$', caseSensitive: false)
+            .firstMatch(norm);
         if (match != null) {
           final num = int.tryParse(match.group(1)!) ?? 0;
           fallbackList.add(MapEntry(num, norm));
@@ -237,69 +602,255 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
     return paths;
   }
 
-  String? _findArchiveFileContent(Archive archive, String path) {
-    final normPath = path.replaceAll('\\', '/').toLowerCase();
+  /// Maps relationship ID to actual archive file path for images in a slide.
+  Map<String, String> _extractSlideImageRels(Archive archive, String slidePath) {
+    final imageRels = <String, String>{};
+    final normSlide = slidePath.replaceAll('\\', '/');
+    final dir = p.posix.dirname(normSlide);
+    final filename = p.posix.basename(normSlide);
+    final relsPath = '$dir/_rels/$filename.rels';
+
+    final relsXml = _findArchiveFileContent(archive, relsPath);
+    if (relsXml != null) {
+      final relMatches =
+          RegExp(r'<Relationship\b([^>]*)/?>', caseSensitive: false)
+              .allMatches(relsXml);
+      for (final rm in relMatches) {
+        final attrs = rm.group(1) ?? '';
+        final idMatch = RegExp(r"""Id=["']([^"']*)["']""", caseSensitive: false)
+            .firstMatch(attrs);
+        final targetMatch =
+            RegExp(r"""Target=["']([^"']*)["']""", caseSensitive: false)
+                .firstMatch(attrs);
+        final typeMatch =
+            RegExp(r"""Type=["']([^"']*)["']""", caseSensitive: false)
+                .firstMatch(attrs);
+
+        final type = typeMatch?.group(1) ?? '';
+        if (idMatch != null && targetMatch != null) {
+          final target = targetMatch.group(1)!.replaceAll('\\', '/');
+          final isImage = type.toLowerCase().contains('image') ||
+              RegExp(r'\.(png|jpe?g|gif|webp|bmp|svg)$', caseSensitive: false)
+                  .hasMatch(target);
+
+          if (isImage) {
+            final resolved = target.startsWith('/')
+                ? p.posix.normalize(target.substring(1))
+                : p.posix.normalize('$dir/$target');
+            imageRels[idMatch.group(1)!] = resolved;
+          }
+        }
+      }
+    }
+    return imageRels;
+  }
+
+  /// Finds SmartArt / diagram data XML paths linked from a slide.
+  List<String> _extractSlideDiagramPaths(Archive archive, String slidePath) {
+    final paths = <String>[];
+    final normSlide = slidePath.replaceAll('\\', '/');
+    final dir = p.posix.dirname(normSlide);
+    final filename = p.posix.basename(normSlide);
+    final relsPath = '$dir/_rels/$filename.rels';
+
+    final relsXml = _findArchiveFileContent(archive, relsPath);
+    if (relsXml != null) {
+      final relMatches =
+          RegExp(r'<Relationship\b([^>]*)/?>', caseSensitive: false)
+              .allMatches(relsXml);
+      for (final rm in relMatches) {
+        final attrs = rm.group(1) ?? '';
+        final targetMatch =
+            RegExp(r"""Target=["']([^"']*)["']""", caseSensitive: false)
+                .firstMatch(attrs);
+        final typeMatch =
+            RegExp(r"""Type=["']([^"']*)["']""", caseSensitive: false)
+                .firstMatch(attrs);
+        if (targetMatch != null && typeMatch != null) {
+          final type = typeMatch.group(1)!.toLowerCase();
+          if (type.contains('diagramdata')) {
+            final target = targetMatch.group(1)!.replaceAll('\\', '/');
+            final resolved = target.startsWith('/')
+                ? p.posix.normalize(target.substring(1))
+                : p.posix.normalize('$dir/$target');
+            paths.add(resolved);
+          }
+        }
+      }
+    }
+    return paths;
+  }
+
+  /// Finds an archive file by path with case-insensitive and slash-agnostic lookup.
+  ArchiveFile? _findArchiveFile(Archive archive, String path) {
+    var normPath = path.replaceAll('\\', '/').toLowerCase();
+    if (normPath.startsWith('./')) normPath = normPath.substring(2);
+    if (normPath.startsWith('/')) normPath = normPath.substring(1);
+
     for (final file in archive) {
-      if (file.isFile && file.name.replaceAll('\\', '/').toLowerCase() == normPath) {
-        return utf8.decode(file.content as List<int>, allowMalformed: true);
+      if (!file.isFile) continue;
+      var name = file.name.replaceAll('\\', '/').toLowerCase();
+      if (name.startsWith('./')) name = name.substring(2);
+      if (name.startsWith('/')) name = name.substring(1);
+
+      if (name == normPath ||
+          name.endsWith('/$normPath') ||
+          normPath.endsWith('/$name')) {
+        return file;
       }
     }
     return null;
   }
 
-  SlideData _parseSlideXml(String slideXml, int slideNumber) {
+  Uint8List? _getArchiveFileBytes(ArchiveFile? file) {
+    if (file == null) return null;
+    final content = file.content;
+    if (content is Uint8List) return content;
+    if (content is List<int>) return Uint8List.fromList(content);
+    return null;
+  }
+
+  String? _findArchiveFileContent(Archive archive, String path) {
+    final file = _findArchiveFile(archive, path);
+    final bytes = _getArchiveFileBytes(file);
+    if (bytes != null) {
+      return utf8.decode(bytes, allowMalformed: true);
+    }
+    return null;
+  }
+
+  /// Parses slide XML into structured paragraphs, images, and tables.
+  SlideData _parseSlideXml(
+    Archive archive,
+    String slideXml,
+    int slideNumber,
+    Map<String, String> imageRels, {
+    List<String> diagramPaths = const [],
+  }) {
     String? title;
     final List<dynamic> items = [];
 
-    // Parse shapes <p:sp>
-    final shapeMatches = RegExp(r'<p:sp\b[^>]*>(.*?)</p:sp>', dotAll: true).allMatches(slideXml);
-    for (final sm in shapeMatches) {
-      final shapeContent = sm.group(1) ?? '';
+    // 1. Extract Images from <a:blip r:embed="..."/>
+    final blipMatches = RegExp(
+      r"""<a:blip\b[^>]*r:(?:embed|link)=["']([^"']*)["']""",
+      caseSensitive: false,
+    ).allMatches(slideXml);
+    final loadedImages = <String>{};
 
-      // Check if shape is title or subtitle
-      final bool isTitleShape = shapeContent.contains('type="title"') ||
-          shapeContent.contains('type="ctrTitle"');
-      final bool isSubtitleShape = shapeContent.contains('type="subTitle"');
-
-      // Extract text body <p:txBody>
-      final txBodyMatch =
-          RegExp(r'<p:txBody\b[^>]*>(.*?)</p:txBody>', dotAll: true).firstMatch(shapeContent);
-      if (txBodyMatch == null) continue;
-
-      final txBody = txBodyMatch.group(1) ?? '';
-      final paragraphs = _parseParagraphs(txBody, isSubtitle: isSubtitleShape);
-
-      if (paragraphs.isEmpty) continue;
-
-      if (isTitleShape && title == null) {
-        title = paragraphs.first.text;
-        // Remaining paragraphs in title shape can be added to items
-        for (int i = 1; i < paragraphs.length; i++) {
-          items.add(paragraphs[i]);
+    for (final bm in blipMatches) {
+      final rId = bm.group(1) ?? '';
+      if (rId.isNotEmpty && imageRels.containsKey(rId)) {
+        final imgPath = imageRels[rId]!;
+        if (!loadedImages.contains(imgPath)) {
+          loadedImages.add(imgPath);
+          final imgFile = _findArchiveFile(archive, imgPath);
+          final imgBytes = _getArchiveFileBytes(imgFile);
+          if (imgBytes != null && imgBytes.isNotEmpty) {
+            items.add(SlideImageItem(
+              bytes: imgBytes,
+              name: p.posix.basename(imgPath),
+            ));
+          }
         }
-      } else {
-        items.addAll(paragraphs);
       }
     }
 
-    // Parse tables <a:tbl> inside <p:graphicFrame>
-    final tblMatches = RegExp(r'<a:tbl\b[^>]*>(.*?)</a:tbl>', dotAll: true).allMatches(slideXml);
+    // 2. Extract Title from shapes specifically designated as title
+    String? titleBodyXml;
+    final spMatches = RegExp(
+      r'<p:sp\b[^>]*>(.*?)</p:sp>',
+      dotAll: true,
+      caseSensitive: false,
+    ).allMatches(slideXml);
+
+    for (final spm in spMatches) {
+      final spContent = spm.group(1) ?? '';
+      final hasTitlePh = RegExp(
+        r"""<p:ph\b[^>]*type=["'](?:title|ctrTitle)["']""",
+        caseSensitive: false,
+      ).hasMatch(spContent);
+      if (hasTitlePh) {
+        final txMatch = RegExp(
+          r'<p:txBody\b[^>]*>(.*?)</p:txBody>',
+          dotAll: true,
+          caseSensitive: false,
+        ).firstMatch(spContent);
+        if (txMatch != null) {
+          titleBodyXml = txMatch.group(1) ?? '';
+          final titleParagraphs =
+              _parseParagraphs(titleBodyXml, isTitleShape: true);
+          if (titleParagraphs.isNotEmpty) {
+            title = titleParagraphs.map((para) => para.fullText).join(' ').trim();
+            break;
+          }
+        }
+      }
+    }
+
+    // 3. Extract non-table text bodies: <p:txBody> and <a:txBody>
+    final slideWithoutTables = slideXml.replaceAll(
+      RegExp(r'<a:tbl\b[^>]*>.*?</a:tbl>', dotAll: true, caseSensitive: false),
+      '',
+    );
+    final txBodyMatches = RegExp(
+      r'<(?:p|a):txBody\b[^>]*>(.*?)</(?:p|a):txBody>',
+      dotAll: true,
+      caseSensitive: false,
+    ).allMatches(slideWithoutTables);
+
+    for (final tbm in txBodyMatches) {
+      final bodyXml = tbm.group(1) ?? '';
+      // If this was the title body and we already extracted it, skip duplicating
+      if (titleBodyXml != null && bodyXml == titleBodyXml) {
+        continue;
+      }
+
+      final paragraphs = _parseParagraphs(bodyXml);
+      for (final para in paragraphs) {
+        if (!para.isEmpty) {
+          items.add(para);
+        }
+      }
+    }
+
+    // 4. Extract Tables: <a:tbl>
+    final tblMatches = RegExp(
+      r'<a:tbl\b[^>]*>(.*?)</a:tbl>',
+      dotAll: true,
+      caseSensitive: false,
+    ).allMatches(slideXml);
+
     for (final tm in tblMatches) {
       final tblContent = tm.group(1) ?? '';
       final List<List<String>> tableRows = [];
 
-      final trMatches = RegExp(r'<a:tr\b[^>]*>(.*?)</a:tr>', dotAll: true).allMatches(tblContent);
+      final trMatches = RegExp(
+        r'<a:tr\b[^>]*>(.*?)</a:tr>',
+        dotAll: true,
+        caseSensitive: false,
+      ).allMatches(tblContent);
+
       for (final tr in trMatches) {
         final trContent = tr.group(1) ?? '';
         final List<String> cellValues = [];
 
-        final tcMatches =
-            RegExp(r'<a:tc\b[^>]*>(.*?)</a:tc>', dotAll: true).allMatches(trContent);
+        final tcMatches = RegExp(
+          r'<a:tc\b[^>]*>(.*?)</a:tc>',
+          dotAll: true,
+          caseSensitive: false,
+        ).allMatches(trContent);
+
         for (final tc in tcMatches) {
           final tcContent = tc.group(1) ?? '';
-          final tMatches =
-              RegExp(r'<a:t(?:\s+[^>]*)?>(.*?)</a:t>', dotAll: true).allMatches(tcContent);
-          final cellText = tMatches.map((m) => _unescapeXml(m.group(1) ?? '')).join(' ');
+          final tMatches = RegExp(
+            r'<a:t(?:\s+[^>]*)?>(.*?)</a:t>',
+            dotAll: true,
+            caseSensitive: false,
+          ).allMatches(tcContent);
+
+          final cellText = tMatches
+              .map((m) => _cleanXmlText(m.group(1) ?? ''))
+              .join(' ');
           cellValues.add(cellText.trim());
         }
 
@@ -313,11 +864,32 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
       }
     }
 
-    // Heuristic: If no title was found, and first item is a single short paragraph, treat as title
+    // 5. Extract SmartArt / Diagram text from linked diagram data XMLs
+    for (final diagPath in diagramPaths) {
+      final diagXml = _findArchiveFileContent(archive, diagPath);
+      if (diagXml != null) {
+        final dgmTextMatches = RegExp(
+          r'<dgm:t\b[^>]*>(.*?)</dgm:t>',
+          dotAll: true,
+          caseSensitive: false,
+        ).allMatches(diagXml);
+        for (final dm in dgmTextMatches) {
+          final paragraphs = _parseParagraphs(dm.group(1) ?? '');
+          for (final para in paragraphs) {
+            if (!para.isEmpty) {
+              items.add(para);
+            }
+          }
+        }
+      }
+    }
+
+    // Fallback title detection: if no explicit title shape was marked,
+    // take the first short paragraph if there are multiple items
     if (title == null && items.isNotEmpty && items.first is SlideParagraphItem) {
-      final firstItem = items.first as SlideParagraphItem;
-      if (firstItem.text.length <= 80 && items.length > 1) {
-        title = firstItem.text;
+      final firstP = items.first as SlideParagraphItem;
+      if (firstP.fullText.length <= 90 && items.length > 1) {
+        title = firstP.fullText;
         items.removeAt(0);
       }
     }
@@ -329,97 +901,178 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
     );
   }
 
-  List<SlideParagraphItem> _parseParagraphs(String txBody, {bool isSubtitle = false}) {
+  /// Parses `<a:p>` paragraphs inside a text body.
+  List<SlideParagraphItem> _parseParagraphs(String txBody, {bool isTitleShape = false}) {
     final List<SlideParagraphItem> list = [];
-    final pMatches = RegExp(r'<a:p\b[^>]*>(.*?)</a:p>', dotAll: true).allMatches(txBody);
+    final pMatches = RegExp(
+      r'<a:p\b[^>]*>(.*?)</a:p>',
+      dotAll: true,
+      caseSensitive: false,
+    ).allMatches(txBody);
 
     for (final pm in pMatches) {
       final pContent = pm.group(1) ?? '';
 
-      // Paragraph properties
+      // Paragraph Properties (alignment, bullet level)
       int level = 0;
       TextAlign alignment = TextAlign.start;
-      final pPrMatch = RegExp(r'<a:pPr\b([^>]*)(?:>(.*?)</a:pPr>|/?>)', dotAll: true).firstMatch(pContent);
+
+      final pPrMatch = RegExp(
+        r'<a:pPr\b([^>]*)(?:>(.*?)</a:pPr>|/?>)',
+        dotAll: true,
+        caseSensitive: false,
+      ).firstMatch(pContent);
+
       if (pPrMatch != null) {
         final attrs = pPrMatch.group(1) ?? '';
-        final lvlMatch = RegExp(r'lvl="(\d+)"').firstMatch(attrs);
+        final lvlMatch = RegExp(r"""lvl=["'](\d+)["']""", caseSensitive: false)
+            .firstMatch(attrs);
         if (lvlMatch != null) {
           level = int.tryParse(lvlMatch.group(1)!) ?? 0;
         }
-        final algnMatch = RegExp(r'algn="([^"]*)"').firstMatch(attrs);
+
+        final algnMatch =
+            RegExp(r"""algn=["']([^"']*)["']""", caseSensitive: false)
+                .firstMatch(attrs);
         if (algnMatch != null) {
           final algn = algnMatch.group(1);
           if (algn == 'ctr') alignment = TextAlign.center;
           if (algn == 'r') alignment = TextAlign.end;
+          if (algn == 'just') alignment = TextAlign.justify;
         }
       }
 
-      // Collect text runs
-      bool isBold = false;
-      bool isItalic = false;
-      double? fontSize;
-
-      final sb = StringBuffer();
-      // Runs and breaks
+      // Extract runs (<a:r>) and line breaks (<a:br/>)
+      final runs = <SlideTextRun>[];
       final elementMatches = RegExp(
         r'(?:<a:r\b[^>]*>(.*?)</a:r>|<a:br\b[^>]*/>|<a:fld\b[^>]*>(.*?)</a:fld>)',
         dotAll: true,
+        caseSensitive: false,
       ).allMatches(pContent);
 
       for (final em in elementMatches) {
-        final matchedText = em.group(0) ?? '';
-        if (matchedText.startsWith('<a:br')) {
-          sb.write('\n');
+        final matchedTag = em.group(0) ?? '';
+        if (matchedTag.toLowerCase().startsWith('<a:br')) {
+          runs.add(const SlideTextRun(text: '\n'));
           continue;
         }
 
         final inner = em.group(1) ?? em.group(2) ?? '';
-        // Check run properties
-        final rPrMatch = RegExp(r'<a:rPr\b([^>]*)/?>').firstMatch(inner);
+        bool isBold = false;
+        bool isItalic = false;
+        bool isUnderline = false;
+        double? fontSize;
+        Color? runColor;
+
+        // Run properties (<a:rPr>)
+        final rPrMatch = RegExp(
+          r'<a:rPr\b([^>]*)(?:>(.*?)</a:rPr>|/?>)',
+          dotAll: true,
+          caseSensitive: false,
+        ).firstMatch(inner);
+
         if (rPrMatch != null) {
           final attrs = rPrMatch.group(1) ?? '';
+          final rPrBody = rPrMatch.group(2) ?? '';
+
           if (attrs.contains('b="1"') || attrs.contains("b='1'")) isBold = true;
           if (attrs.contains('i="1"') || attrs.contains("i='1'")) isItalic = true;
-          final szMatch = RegExp(r'sz="(\d+)"').firstMatch(attrs);
+          if ((attrs.contains('u="') || attrs.contains("u='")) &&
+              !attrs.contains('u="none"') &&
+              !attrs.contains("u='none'")) {
+            isUnderline = true;
+          }
+
+          final szMatch = RegExp(r"""sz=["'](\d+)["']""", caseSensitive: false)
+              .firstMatch(attrs);
           if (szMatch != null) {
             final sz = int.tryParse(szMatch.group(1)!);
             if (sz != null) fontSize = sz / 100.0;
           }
+
+          // Check color
+          final colorMatch = RegExp(
+            r"""<a:srgbClr\b[^>]*val=["']([0-9a-fA-F]{6})["']""",
+            caseSensitive: false,
+          ).firstMatch(rPrBody.isNotEmpty ? rPrBody : attrs);
+
+          if (colorMatch != null) {
+            final hex = colorMatch.group(1)!;
+            final val = int.tryParse('FF$hex', radix: 16);
+            if (val != null) runColor = Color(val);
+          }
         }
 
-        // Extract <a:t>
-        final tMatches = RegExp(r'<a:t(?:\s+[^>]*)?>(.*?)</a:t>', dotAll: true).allMatches(inner);
-        for (final tm in tMatches) {
-          sb.write(_unescapeXml(tm.group(1) ?? ''));
+        // Extract text in <a:t>
+        final tMatches = RegExp(
+          r'<a:t(?:\s+[^>]*)?>(.*?)</a:t>',
+          dotAll: true,
+          caseSensitive: false,
+        ).allMatches(inner);
+
+        final runText = tMatches
+            .map((m) => _cleanXmlText(m.group(1) ?? ''))
+            .join();
+
+        if (runText.isNotEmpty) {
+          runs.add(SlideTextRun(
+            text: runText,
+            isBold: isBold,
+            isItalic: isItalic,
+            isUnderline: isUnderline,
+            fontSize: fontSize,
+            color: runColor,
+          ));
         }
       }
 
-      final fullText = sb.toString().trim();
-      if (fullText.isNotEmpty) {
-        list.add(
-          SlideParagraphItem(
-            text: fullText,
-            level: level,
-            isBold: isBold,
-            isItalic: isItalic,
-            alignment: alignment,
-            fontSize: fontSize,
-            isSubtitle: isSubtitle,
-          ),
-        );
+      // Fallback: If no <a:r> matched but paragraph has direct <a:t>
+      if (runs.isEmpty) {
+        final tMatches = RegExp(
+          r'<a:t(?:\s+[^>]*)?>(.*?)</a:t>',
+          dotAll: true,
+          caseSensitive: false,
+        ).allMatches(pContent);
+
+        final fallbackText = tMatches
+            .map((m) => _cleanXmlText(m.group(1) ?? ''))
+            .join(' ')
+            .trim();
+
+        if (fallbackText.isNotEmpty) {
+          runs.add(SlideTextRun(text: fallbackText));
+        }
+      }
+
+      if (runs.isNotEmpty) {
+        list.add(SlideParagraphItem(
+          runs: runs,
+          level: level,
+          alignment: alignment,
+          isTitle: isTitleShape,
+        ));
       }
     }
 
     return list;
   }
 
-  static String _unescapeXml(String input) {
-    return input
-        .replaceAll('&quot;', '"')
-        .replaceAll('&apos;', "'")
+  /// Completely unescapes XML entities and strips leaked tags.
+  static String _cleanXmlText(String raw) {
+    if (raw.isEmpty) return '';
+
+    var text = raw.replaceAll(RegExp(r'<[^>]*>'), '');
+    text = text.replaceAll(RegExp(r'xml:space="preserve">?'), '');
+
+    text = text
+        .replaceAll('&amp;', '&')
         .replaceAll('&lt;', '<')
         .replaceAll('&gt;', '>')
-        .replaceAll('&amp;', '&')
+        .replaceAll('&quot;', '"')
+        .replaceAll('&apos;', "'")
+        .replaceAll('&#xA;', '\n')
+        .replaceAll('&#xD;', '')
+        .replaceAll('&nbsp;', ' ')
         .replaceAllMapped(RegExp(r'&#(\d+);'), (m) {
           final code = int.tryParse(m.group(1)!);
           return code != null ? String.fromCharCode(code) : m.group(0)!;
@@ -428,121 +1081,13 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
           final code = int.tryParse(m.group(1)!, radix: 16);
           return code != null ? String.fromCharCode(code) : m.group(0)!;
         });
+
+    return text;
   }
 
-  Future<void> _shareFile() async {
-    try {
-      await Share.shareXFiles([XFile(widget.filePath)]);
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Failed to share file: $e')),
-        );
-      }
-    }
-  }
-
-  Future<void> _openExternal() async {
-    try {
-      final result = await OpenFilex.open(widget.filePath);
-      if (result.type != ResultType.done && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Could not open file: ${result.message}')),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error opening file: $e')),
-        );
-      }
-    }
-  }
-
-  void _goToSlide(int index) {
-    if (index >= 0 && index < _slides.length) {
-      _pageController.animateToPage(
-        index,
-        duration: const Duration(milliseconds: 300),
-        curve: Curves.easeInOut,
-      );
-    }
-  }
-
-  void _showSlidePicker() {
-    showModalBottomSheet(
-      context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (context) {
-        return DraggableScrollableSheet(
-          expand: false,
-          initialChildSize: 0.6,
-          maxChildSize: 0.85,
-          minChildSize: 0.4,
-          builder: (context, scrollController) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
-                  child: Text(
-                    'All Slides (${_slides.length})',
-                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.bold,
-                        ),
-                  ),
-                ),
-                const Divider(),
-                Expanded(
-                  child: ListView.builder(
-                    controller: scrollController,
-                    itemCount: _slides.length,
-                    itemBuilder: (context, idx) {
-                      final slide = _slides[idx];
-                      final isCurrent = idx == _currentSlideIndex;
-                      final titleText = slide.title ??
-                          (slide.items.isNotEmpty && slide.items.first is SlideParagraphItem
-                              ? (slide.items.first as SlideParagraphItem).text
-                              : '(No text on slide)');
-
-                      return ListTile(
-                        leading: CircleAvatar(
-                          radius: 16,
-                          backgroundColor: isCurrent
-                              ? Theme.of(context).colorScheme.primary
-                              : Theme.of(context).colorScheme.surfaceContainerHighest,
-                          foregroundColor: isCurrent
-                              ? Theme.of(context).colorScheme.onPrimary
-                              : Theme.of(context).colorScheme.onSurfaceVariant,
-                          child: Text('${idx + 1}', style: const TextStyle(fontSize: 12)),
-                        ),
-                        title: Text(
-                          titleText,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontWeight: isCurrent ? FontWeight.bold : FontWeight.normal,
-                          ),
-                        ),
-                        trailing: isCurrent
-                            ? Icon(Icons.check_circle, color: Theme.of(context).colorScheme.primary, size: 20)
-                            : null,
-                        onTap: () {
-                          Navigator.pop(context);
-                          _goToSlide(idx);
-                        },
-                      );
-                    },
-                  ),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
-  }
+  // ==========================================
+  // In-Presentation Search
+  // ==========================================
 
   void _onSearchChanged(String query) {
     setState(() {
@@ -558,12 +1103,14 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
 
     for (int i = 0; i < _slides.length; i++) {
       final slide = _slides[i];
-      if (slide.title != null && slide.title!.toLowerCase().contains(queryLower)) {
+      if (slide.title != null &&
+          slide.title!.toLowerCase().contains(queryLower)) {
         newMatches.add(_PptxSearchMatch(slideIndex: i, text: slide.title!));
       }
       for (final item in slide.items) {
-        if (item is SlideParagraphItem && item.text.toLowerCase().contains(queryLower)) {
-          newMatches.add(_PptxSearchMatch(slideIndex: i, text: item.text));
+        if (item is SlideParagraphItem &&
+            item.fullText.toLowerCase().contains(queryLower)) {
+          newMatches.add(_PptxSearchMatch(slideIndex: i, text: item.fullText));
         } else if (item is SlideTableItem) {
           for (final row in item.rows) {
             for (final cell in row) {
@@ -596,86 +1143,137 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
   void _goToPrevMatch() {
     if (_matches.isEmpty) return;
     setState(() {
-      _currentMatchIndex = (_currentMatchIndex - 1 + _matches.length) % _matches.length;
+      _currentMatchIndex =
+          (_currentMatchIndex - 1 + _matches.length) % _matches.length;
     });
     _jumpToMatch(_currentMatchIndex);
   }
 
-  void _jumpToMatch(int index) {
-    if (index < 0 || index >= _matches.length) return;
-    final match = _matches[index];
+  void _jumpToMatch(int matchIndex) {
+    if (matchIndex < 0 || matchIndex >= _matches.length) return;
+    final match = _matches[matchIndex];
     _goToSlide(match.slideIndex);
   }
 
-  TextSpan _buildHighlightedSpan(String text, TextStyle baseStyle) {
-    if (_searchQuery.isEmpty) {
-      return TextSpan(text: text, style: baseStyle);
+  void _goToSlide(int index) {
+    if (index >= 0 && index < _slides.length) {
+      _pageController.animateToPage(
+        index,
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeInOut,
+      );
     }
+  }
 
-    final queryLower = _searchQuery.toLowerCase();
-    final textLower = text.toLowerCase();
-    final spans = <TextSpan>[];
-    int start = 0;
+  void _showSlidePicker() {
+    showModalBottomSheet(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (context) {
+        return DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.6,
+          maxChildSize: 0.85,
+          minChildSize: 0.4,
+          builder: (context, scrollController) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+                  child: Text(
+                    'All Slides (${_slides.length})',
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.bold,
+                        ),
+                  ),
+                ),
+                const Divider(),
+                Expanded(
+                  child: ListView.builder(
+                    controller: scrollController,
+                    itemCount: _slides.length,
+                    itemBuilder: (context, idx) {
+                      final slide = _slides[idx];
+                      final isCurrent = idx == _currentSlideIndex;
+                      final titleText = slide.title ??
+                          (slide.paragraphs.isNotEmpty
+                              ? slide.paragraphs.first.fullText
+                              : (slide.images.isNotEmpty
+                                  ? 'Image Slide'
+                                  : 'Slide ${idx + 1}'));
 
-    while (true) {
-      final index = textLower.indexOf(queryLower, start);
-      if (index == -1) {
-        if (start < text.length) {
-          spans.add(TextSpan(text: text.substring(start), style: baseStyle));
-        }
-        break;
-      }
-
-      if (index > start) {
-        spans.add(TextSpan(text: text.substring(start, index), style: baseStyle));
-      }
-
-      final matchedText = text.substring(index, index + queryLower.length);
-      spans.add(TextSpan(
-        text: matchedText,
-        style: baseStyle.copyWith(
-          backgroundColor: Colors.amber.shade300,
-          color: Colors.black,
-          fontWeight: FontWeight.bold,
-        ),
-      ));
-
-      start = index + queryLower.length;
-    }
-
-    return TextSpan(children: spans);
+                      return ListTile(
+                        leading: CircleAvatar(
+                          radius: 16,
+                          backgroundColor: isCurrent
+                              ? Theme.of(context).colorScheme.primary
+                              : Theme.of(context)
+                                  .colorScheme
+                                  .surfaceContainerHighest,
+                          foregroundColor: isCurrent
+                              ? Theme.of(context).colorScheme.onPrimary
+                              : Theme.of(context).colorScheme.onSurfaceVariant,
+                          child: Text('${idx + 1}',
+                              style: const TextStyle(fontSize: 12)),
+                        ),
+                        title: Text(
+                          titleText,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontWeight: isCurrent
+                                ? FontWeight.bold
+                                : FontWeight.normal,
+                          ),
+                        ),
+                        trailing: isCurrent
+                            ? Icon(Icons.check_circle,
+                                color: Theme.of(context).colorScheme.primary,
+                                size: 20)
+                            : null,
+                        onTap: () {
+                          Navigator.pop(context);
+                          _goToSlide(idx);
+                        },
+                      );
+                    },
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
   }
 
   void _showGoToSlideDialog() {
-    final controller = TextEditingController(text: '${_currentSlideIndex + 1}');
+    final controller =
+        TextEditingController(text: '${_currentSlideIndex + 1}');
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Go to Slide'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('Enter slide number (1 to ${_slides.length}):'),
-            const SizedBox(height: 12),
-            TextField(
-              controller: controller,
-              keyboardType: TextInputType.number,
-              autofocus: true,
-              decoration: const InputDecoration(
-                border: OutlineInputBorder(),
-                labelText: 'Slide Number',
-                prefixIcon: Icon(Icons.pin_outlined),
-              ),
-              onSubmitted: (val) {
-                final slide = int.tryParse(val);
-                if (slide != null && slide >= 1 && slide <= _slides.length) {
-                  Navigator.pop(ctx);
-                  _goToSlide(slide - 1);
-                }
-              },
-            ),
-          ],
+        content: TextField(
+          controller: controller,
+          keyboardType: TextInputType.number,
+          autofocus: true,
+          inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+          decoration: InputDecoration(
+            border: const OutlineInputBorder(),
+            labelText: 'Slide Number (1 to ${_slides.length})',
+            prefixIcon: const Icon(Icons.pin_outlined),
+          ),
+          onSubmitted: (val) {
+            final num = int.tryParse(val);
+            if (num != null && num >= 1 && num <= _slides.length) {
+              Navigator.pop(ctx);
+              _goToSlide(num - 1);
+            }
+          },
         ),
         actions: [
           TextButton(
@@ -684,16 +1282,10 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
           ),
           FilledButton(
             onPressed: () {
-              final slide = int.tryParse(controller.text);
-              if (slide != null && slide >= 1 && slide <= _slides.length) {
+              final num = int.tryParse(controller.text);
+              if (num != null && num >= 1 && num <= _slides.length) {
                 Navigator.pop(ctx);
-                _goToSlide(slide - 1);
-              } else {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text('Please enter a valid slide (1-${_slides.length})'),
-                  ),
-                );
+                _goToSlide(num - 1);
               }
             },
             child: const Text('Go'),
@@ -703,82 +1295,64 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
     );
   }
 
+  Future<void> _shareFile() async {
+    try {
+      await Share.shareXFiles([XFile(widget.filePath)]);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to share file: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _openExternal() async {
+    try {
+      final result = await OpenFilex.open(widget.filePath);
+      if (result.type != ResultType.done && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not open file: ${result.message}')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error opening file: $e')),
+        );
+      }
+    }
+  }
+
+  // ==========================================
+  // UI Builders
+  // ==========================================
+
   @override
   Widget build(BuildContext context) {
     final fileName = p.basename(widget.filePath);
-    final theme = Theme.of(context);
 
     return Scaffold(
+      backgroundColor: const Color(0xFF1E1E1E), // Cinematic presentation stage
       appBar: _isSearchMode
-          ? AppBar(
-              leading: IconButton(
-                icon: const Icon(Icons.arrow_back),
-                onPressed: () {
-                  setState(() {
-                    _isSearchMode = false;
-                    _searchQuery = '';
-                    _matches = [];
-                    _searchController.clear();
-                  });
-                },
-              ),
-              title: TextField(
-                controller: _searchController,
-                focusNode: _searchFocusNode,
-                autofocus: true,
-                decoration: const InputDecoration(
-                  hintText: 'Search in slides...',
-                  border: InputBorder.none,
-                ),
-                textInputAction: TextInputAction.search,
-                onChanged: _onSearchChanged,
-              ),
-              actions: [
-                if (_searchQuery.isNotEmpty)
-                  Center(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 8.0),
-                      child: Text(
-                        _matches.isEmpty
-                            ? '0 found'
-                            : '${_currentMatchIndex + 1}/${_matches.length} (Slide ${_matches[_currentMatchIndex].slideIndex + 1})',
-                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
-                      ),
-                    ),
-                  ),
-                IconButton(
-                  icon: const Icon(Icons.keyboard_arrow_up),
-                  tooltip: 'Previous match',
-                  onPressed: _matches.isNotEmpty ? _goToPrevMatch : null,
-                ),
-                IconButton(
-                  icon: const Icon(Icons.keyboard_arrow_down),
-                  tooltip: 'Next match',
-                  onPressed: _matches.isNotEmpty ? _goToNextMatch : null,
-                ),
-                IconButton(
-                  icon: const Icon(Icons.close),
-                  onPressed: () {
-                    _searchController.clear();
-                    _onSearchChanged('');
-                  },
-                ),
-              ],
-            )
+          ? _buildSearchAppBar()
           : AppBar(
               title: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
                     fileName,
-                    maxLines: 1,
+                    style: const TextStyle(fontSize: 16),
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
                   ),
                   if (_slides.isNotEmpty)
                     Text(
                       'Slide ${_currentSlideIndex + 1} of ${_slides.length}',
-                      style: TextStyle(fontSize: 11, color: theme.colorScheme.onSurfaceVariant),
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSurfaceVariant,
+                          ),
                     ),
                 ],
               ),
@@ -788,15 +1362,13 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
                     icon: const Icon(Icons.search),
                     tooltip: 'Search slides',
                     onPressed: () {
-                      setState(() {
-                        _isSearchMode = true;
-                      });
+                      setState(() => _isSearchMode = true);
                       _searchFocusNode.requestFocus();
                     },
                   ),
                   IconButton(
-                    icon: const Icon(Icons.view_carousel_outlined),
-                    tooltip: 'Slide list',
+                    icon: const Icon(Icons.grid_view_rounded),
+                    tooltip: 'Slide grid',
                     onPressed: _showSlidePicker,
                   ),
                 ],
@@ -841,15 +1413,75 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
     );
   }
 
+  PreferredSizeWidget _buildSearchAppBar() {
+    return AppBar(
+      leading: IconButton(
+        icon: const Icon(Icons.arrow_back),
+        onPressed: () {
+          setState(() {
+            _isSearchMode = false;
+            _searchQuery = '';
+            _matches = [];
+            _searchController.clear();
+          });
+        },
+      ),
+      title: TextField(
+        controller: _searchController,
+        focusNode: _searchFocusNode,
+        autofocus: true,
+        decoration: const InputDecoration(
+          hintText: 'Search within slides...',
+          border: InputBorder.none,
+        ),
+        textInputAction: TextInputAction.search,
+        onChanged: _onSearchChanged,
+      ),
+      actions: [
+        if (_searchQuery.isNotEmpty)
+          Center(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8.0),
+              child: Text(
+                _matches.isEmpty
+                    ? '0 found'
+                    : '${_currentMatchIndex + 1}/${_matches.length}',
+                style:
+                    const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ),
+        IconButton(
+          icon: const Icon(Icons.keyboard_arrow_up),
+          tooltip: 'Previous match',
+          onPressed: _matches.isNotEmpty ? _goToPrevMatch : null,
+        ),
+        IconButton(
+          icon: const Icon(Icons.keyboard_arrow_down),
+          tooltip: 'Next match',
+          onPressed: _matches.isNotEmpty ? _goToNextMatch : null,
+        ),
+        IconButton(
+          icon: const Icon(Icons.close),
+          onPressed: () {
+            _searchController.clear();
+            _onSearchChanged('');
+          },
+        ),
+      ],
+    );
+  }
+
   Widget _buildBody() {
     if (_isLoading) {
       return const Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            CircularProgressIndicator(),
+            CircularProgressIndicator(color: Colors.orange),
             SizedBox(height: 16),
-            Text('Loading presentation...'),
+            Text('Rendering PowerPoint slides...',
+                style: TextStyle(color: Colors.white70)),
           ],
         ),
       );
@@ -858,27 +1490,28 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
     if (_errorMessage != null) {
       return Center(
         child: Padding(
-          padding: const EdgeInsets.all(24),
+          padding: const EdgeInsets.all(28),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(
+              const Icon(
                 Icons.error_outline_rounded,
                 size: 56,
-                color: Theme.of(context).colorScheme.error,
+                color: Colors.redAccent,
               ),
               const SizedBox(height: 16),
-              Text(
+              const Text(
                 'Unable to display presentation',
-                style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
+                style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white),
                 textAlign: TextAlign.center,
               ),
               const SizedBox(height: 8),
               Text(
                 _errorMessage!,
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
+                style: const TextStyle(color: Colors.white70, fontSize: 14),
                 textAlign: TextAlign.center,
               ),
               const SizedBox(height: 24),
@@ -907,7 +1540,8 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
 
     if (_slides.isEmpty) {
       return const Center(
-        child: Text('No slides in presentation.'),
+        child: Text('No slides in presentation.',
+            style: TextStyle(color: Colors.white70)),
       );
     }
 
@@ -920,192 +1554,182 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
         });
       },
       itemBuilder: (context, index) {
-        return _buildSlideCard(_slides[index]);
+        return _buildSlideCanvas(_slides[index]);
       },
     );
   }
 
-  Widget _buildSlideCard(SlideData slide) {
-    final theme = Theme.of(context);
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      child: Card(
-        elevation: 2,
-        clipBehavior: Clip.antiAlias,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: theme.colorScheme.outlineVariant.withValues(alpha: 0.6)),
-        ),
-        color: theme.colorScheme.surfaceContainerLowest,
-        child: Column(
-          children: [
-            // Slide Header with index badge
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              color: theme.colorScheme.surfaceContainer,
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: theme.colorScheme.primaryContainer,
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Text(
-                      'Slide ${slide.slideIndex}',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.bold,
-                        color: theme.colorScheme.onPrimaryContainer,
-                      ),
-                    ),
-                  ),
-                  Text(
-                    '${slide.slideIndex} / ${_slides.length}',
-                    style: TextStyle(fontSize: 12, color: theme.colorScheme.onSurfaceVariant),
-                  ),
-                ],
+  /// Builds an authentic 16:9 presentation slide canvas.
+  Widget _buildSlideCanvas(SlideData slide) {
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: 800),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(12),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.4),
+                blurRadius: 18,
+                offset: const Offset(0, 8),
               ),
-            ),
-
-            // Slide Content
-            Expanded(
-              child: slide.isEmpty
-                  ? Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.slideshow_outlined,
-                            size: 64,
-                            color: theme.colorScheme.outline.withValues(alpha: 0.6),
+            ],
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // Slide Top Accent Bar & Number
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+                  color: const Color(0xFFF3F3F3),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: Colors.orange.shade700,
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          'Slide ${slide.slideIndex}',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.white,
                           ),
-                          const SizedBox(height: 12),
-                          Text(
-                            'Visual Slide',
-                            style: theme.textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.bold,
-                              color: theme.colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 32),
-                            child: Text(
-                              'This slide contains images, shapes, or media elements without readable text.',
-                              textAlign: TextAlign.center,
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: theme.colorScheme.outline,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    )
-                  : Scrollbar(
-                      thumbVisibility: false,
-                      child: SingleChildScrollView(
-                        padding: const EdgeInsets.all(20),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            // Slide Title
-                            if (slide.title != null && slide.title!.isNotEmpty) ...[
-                              SelectableText.rich(
-                                _buildHighlightedSpan(
-                                  slide.title!,
-                                  theme.textTheme.headlineSmall?.copyWith(
-                                        fontWeight: FontWeight.bold,
-                                        color: theme.colorScheme.primary,
-                                      ) ??
-                                      const TextStyle(),
-                                ),
-                              ),
-                              const SizedBox(height: 6),
-                              Container(
-                                width: 48,
-                                height: 3,
-                                decoration: BoxDecoration(
-                                  color: theme.colorScheme.primary,
-                                  borderRadius: BorderRadius.circular(2),
-                                ),
-                              ),
-                              const SizedBox(height: 16),
-                            ],
-
-                            // Slide Items
-                            ...slide.items.map((item) {
-                              if (item is SlideParagraphItem) {
-                                return _buildParagraphWidget(item, theme);
-                              } else if (item is SlideTableItem) {
-                                return _buildTableWidget(item, theme);
-                              }
-                              return const SizedBox.shrink();
-                            }),
-                          ],
                         ),
                       ),
-                    ),
+                      Text(
+                        '${slide.slideIndex} of ${_slides.length}',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Colors.black54,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+
+                // Slide Inner Content
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(28, 24, 28, 28),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // Slide Title
+                      if (slide.title != null && slide.title!.isNotEmpty) ...[
+                        SelectableText.rich(
+                          _buildHighlightedSpan(
+                            slide.title!,
+                            const TextStyle(
+                              fontSize: 22,
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFFD32F2F), // PowerPoint Crimson
+                              height: 1.25,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Container(
+                          width: 48,
+                          height: 3,
+                          decoration: BoxDecoration(
+                            color: Colors.orange.shade700,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                        const SizedBox(height: 20),
+                      ],
+
+                      // Slide Elements (Paragraphs, Images, Tables)
+                      if (slide.isEmpty)
+                        const Center(
+                          child: Padding(
+                            padding: EdgeInsets.symmetric(vertical: 40),
+                            child: Text(
+                              '(Empty slide)',
+                              style: TextStyle(color: Colors.black38),
+                            ),
+                          ),
+                        )
+                      else
+                        ...slide.items.map((item) {
+                          if (item is SlideParagraphItem) {
+                            return _buildParagraphWidget(item);
+                          } else if (item is SlideImageItem) {
+                            return _buildImageWidget(item);
+                          } else if (item is SlideTableItem) {
+                            return _buildTableWidget(item);
+                          }
+                          return const SizedBox.shrink();
+                        }),
+                    ],
+                  ),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       ),
     );
   }
 
-  Widget _buildParagraphWidget(SlideParagraphItem item, ThemeData theme) {
-    final double leftIndent = item.level * 16.0;
+  Widget _buildParagraphWidget(SlideParagraphItem item) {
+    final double leftIndent = item.level * 20.0;
+    final bool showBullet = item.level > 0 || !item.isTitle;
 
     return Padding(
-      padding: EdgeInsets.only(left: leftIndent, top: 4, bottom: 4),
+      padding: EdgeInsets.only(left: leftIndent, top: 4, bottom: 6),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Bullet indicator
-          if (item.level > 0)
+          if (showBullet)
             Padding(
-              padding: const EdgeInsets.only(top: 7, right: 8),
+              padding: const EdgeInsets.only(top: 8, right: 10),
               child: Container(
-                width: item.level == 1 ? 5 : 4,
-                height: item.level == 1 ? 5 : 4,
+                width: item.level == 0 ? 6 : 5,
+                height: item.level == 0 ? 6 : 5,
                 decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: item.level == 1 ? theme.colorScheme.primary : theme.colorScheme.outline,
-                ),
-              ),
-            )
-          else if (!item.isSubtitle)
-            Padding(
-              padding: const EdgeInsets.only(top: 8, right: 8),
-              child: Container(
-                width: 6,
-                height: 6,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: theme.colorScheme.primary,
+                  shape: item.level > 1 ? BoxShape.rectangle : BoxShape.circle,
+                  color: item.level == 0
+                      ? Colors.orange.shade800
+                      : Colors.black54,
                 ),
               ),
             ),
-
           Expanded(
             child: SelectableText.rich(
-              _buildHighlightedSpan(
-                item.text,
-                TextStyle(
-                  fontSize: item.fontSize != null
-                      ? item.fontSize!.clamp(13.0, 22.0)
-                      : (item.isSubtitle ? 15 : 14),
-                  fontWeight: item.isBold
-                      ? FontWeight.bold
-                      : (item.isSubtitle ? FontWeight.w500 : FontWeight.normal),
-                  fontStyle: item.isItalic ? FontStyle.italic : FontStyle.normal,
-                  color: item.isSubtitle
-                      ? theme.colorScheme.onSurfaceVariant
-                      : theme.colorScheme.onSurface,
-                  height: 1.4,
-                ),
+              TextSpan(
+                children: item.runs.map((r) {
+                  // Prevent invisible white/very-light slide text on the white slide card
+                  final effectiveColor =
+                      (r.color != null && r.color!.computeLuminance() <= 0.78)
+                          ? r.color!
+                          : const Color(0xFF222222);
+                  final textStyle = TextStyle(
+                    fontSize: r.fontSize != null
+                        ? r.fontSize!.clamp(12.0, 24.0)
+                        : (item.level == 0 ? 15.0 : 14.0),
+                    fontWeight:
+                        r.isBold ? FontWeight.bold : FontWeight.normal,
+                    fontStyle:
+                        r.isItalic ? FontStyle.italic : FontStyle.normal,
+                    decoration: r.isUnderline
+                        ? TextDecoration.underline
+                        : TextDecoration.none,
+                    color: effectiveColor,
+                    height: 1.45,
+                  );
+                  return _buildHighlightedSpan(r.text, textStyle);
+                }).toList(),
               ),
               textAlign: item.alignment,
             ),
@@ -1115,24 +1739,44 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
     );
   }
 
-  Widget _buildTableWidget(SlideTableItem table, ThemeData theme) {
-    if (table.rows.isEmpty) return const SizedBox.shrink();
+  Widget _buildImageWidget(SlideImageItem imageItem) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 14),
+      child: Center(
+        child: Container(
+          constraints: const BoxConstraints(maxHeight: 340),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: Colors.black12),
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: Image.memory(
+              imageItem.bytes,
+              fit: BoxFit.contain,
+              errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTableWidget(SlideTableItem table) {
+    if (table.isEmpty) return const SizedBox.shrink();
 
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 12),
+      padding: const EdgeInsets.symmetric(vertical: 14),
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Container(
           decoration: BoxDecoration(
-            border: Border.all(color: theme.dividerColor),
-            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: Colors.black26),
+            borderRadius: BorderRadius.circular(6),
           ),
           child: Table(
             defaultVerticalAlignment: TableCellVerticalAlignment.middle,
-            border: TableBorder(
-              horizontalInside: BorderSide(color: theme.dividerColor.withValues(alpha: 0.5)),
-              verticalInside: BorderSide(color: theme.dividerColor.withValues(alpha: 0.5)),
-            ),
+            border: TableBorder.all(color: Colors.black12),
             defaultColumnWidth: const IntrinsicColumnWidth(),
             children: table.rows.asMap().entries.map((entry) {
               final rowIdx = entry.key;
@@ -1142,20 +1786,21 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
               return TableRow(
                 decoration: BoxDecoration(
                   color: isHeader
-                      ? theme.colorScheme.surfaceContainerHighest
-                      : (rowIdx % 2 == 0
-                          ? theme.colorScheme.surface
-                          : theme.colorScheme.surfaceContainerLowest),
+                      ? Colors.orange.shade50
+                      : (rowIdx % 2 == 0 ? Colors.white : const Color(0xFFFAFAFA)),
                 ),
                 children: rowCells.map((cell) {
                   return Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                     child: SelectableText.rich(
                       _buildHighlightedSpan(
                         cell,
                         TextStyle(
-                          fontSize: 12,
-                          fontWeight: isHeader ? FontWeight.bold : FontWeight.normal,
+                          fontSize: 13,
+                          fontWeight:
+                              isHeader ? FontWeight.bold : FontWeight.normal,
+                          color: const Color(0xFF222222),
                         ),
                       ),
                     ),
@@ -1169,17 +1814,56 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
     );
   }
 
+  TextSpan _buildHighlightedSpan(String text, TextStyle baseStyle) {
+    if (_searchQuery.isEmpty) {
+      return TextSpan(text: text, style: baseStyle);
+    }
+
+    final queryLower = _searchQuery.toLowerCase();
+    final textLower = text.toLowerCase();
+    final spans = <TextSpan>[];
+    int start = 0;
+
+    while (true) {
+      final index = textLower.indexOf(queryLower, start);
+      if (index == -1) {
+        if (start < text.length) {
+          spans.add(TextSpan(text: text.substring(start), style: baseStyle));
+        }
+        break;
+      }
+
+      if (index > start) {
+        spans.add(
+            TextSpan(text: text.substring(start, index), style: baseStyle));
+      }
+
+      final matchedText = text.substring(index, index + queryLower.length);
+      spans.add(TextSpan(
+        text: matchedText,
+        style: baseStyle.copyWith(
+          backgroundColor: Colors.amber.shade300,
+          color: Colors.black,
+          fontWeight: FontWeight.bold,
+        ),
+      ));
+
+      start = index + queryLower.length;
+    }
+
+    return TextSpan(children: spans);
+  }
+
   Widget? _buildBottomNav() {
     if (_slides.isEmpty) return null;
 
-    final theme = Theme.of(context);
     final canGoBack = _currentSlideIndex > 0;
     final canGoForward = _currentSlideIndex < _slides.length - 1;
 
     return Container(
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainer,
-        border: Border(top: BorderSide(color: theme.dividerColor)),
+      decoration: const BoxDecoration(
+        color: Color(0xFF252525),
+        border: Border(top: BorderSide(color: Colors.white12)),
       ),
       child: SafeArea(
         top: false,
@@ -1188,36 +1872,50 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
           child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              IconButton.filledTonal(
-                icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 18),
+              IconButton(
+                icon: const Icon(Icons.arrow_back_ios_new_rounded,
+                    size: 18, color: Colors.white70),
                 tooltip: 'Previous slide',
-                onPressed: canGoBack ? () => _goToSlide(_currentSlideIndex - 1) : null,
+                onPressed:
+                    canGoBack ? () => _goToSlide(_currentSlideIndex - 1) : null,
               ),
               Expanded(
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
                   child: SliderTheme(
                     data: SliderTheme.of(context).copyWith(
-                      thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                      thumbShape:
+                          const RoundSliderThumbShape(enabledThumbRadius: 6),
                       trackHeight: 3,
+                      activeTrackColor: Colors.orange.shade700,
+                      inactiveTrackColor: Colors.white24,
+                      thumbColor: Colors.orange.shade700,
                     ),
                     child: Slider(
                       value: _currentSlideIndex.toDouble(),
                       min: 0,
-                      max: (_slides.length - 1).toDouble().clamp(0.0, double.infinity),
-                      divisions: _slides.length > 1 ? _slides.length - 1 : 1,
+                      max: _slides.length > 1
+                          ? (_slides.length - 1).toDouble()
+                          : 1.0,
+                      divisions:
+                          _slides.length > 1 ? _slides.length - 1 : null,
                       label: 'Slide ${_currentSlideIndex + 1}',
-                      onChanged: (val) {
-                        _goToSlide(val.round());
-                      },
+                      onChanged: _slides.length > 1
+                          ? (val) {
+                              _goToSlide(val.round());
+                            }
+                          : null,
                     ),
                   ),
                 ),
               ),
-              IconButton.filledTonal(
-                icon: const Icon(Icons.arrow_forward_ios_rounded, size: 18),
+              IconButton(
+                icon: const Icon(Icons.arrow_forward_ios_rounded,
+                    size: 18, color: Colors.white70),
                 tooltip: 'Next slide',
-                onPressed: canGoForward ? () => _goToSlide(_currentSlideIndex + 1) : null,
+                onPressed: canGoForward
+                    ? () => _goToSlide(_currentSlideIndex + 1)
+                    : null,
               ),
             ],
           ),
@@ -1235,4 +1933,23 @@ class _PptxSearchMatch {
     required this.slideIndex,
     required this.text,
   });
+}
+
+class _LegacySlideBucket {
+  String? title;
+  final List<SlideParagraphItem> paragraphs = [];
+  final Set<String> _seen = {};
+
+  bool get isEmpty =>
+      (title == null || title!.trim().isEmpty) && paragraphs.isEmpty;
+
+  void addParagraph(String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty || trimmed == title || !_seen.add(trimmed)) return;
+    paragraphs.add(
+      SlideParagraphItem(
+        runs: [SlideTextRun(text: trimmed)],
+      ),
+    );
+  }
 }

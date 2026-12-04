@@ -47,7 +47,6 @@ class MainActivity : FlutterActivity() {
                 } else {
                     fileChannel?.invokeMethod("onFileOpened", resolvedPath)
                         ?: run {
-                            // If channel is not yet ready, save it as initial
                             initialFilePath = resolvedPath
                         }
                 }
@@ -75,7 +74,6 @@ class MainActivity : FlutterActivity() {
                 }
 
                 if (displayName.isNullOrBlank()) {
-                    // Try to deduce extension from mime type
                     val mimeType = contentResolver.getType(uri)
                     val ext = when (mimeType) {
                         "application/pdf" -> ".pdf"

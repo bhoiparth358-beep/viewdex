@@ -42,6 +42,8 @@ class HomeScreen extends ConsumerWidget {
               ),
               const SizedBox(height: 24),
               _buildStorageCard(context, storageInfoAsync),
+              const SizedBox(height: 16),
+              _buildDownloadsCard(context),
               const SizedBox(height: 24),
               Text(
                 'Quick Access',
@@ -69,7 +71,7 @@ class HomeScreen extends ConsumerWidget {
       color: Theme.of(context).colorScheme.primaryContainer,
       clipBehavior: Clip.antiAlias,
       child: InkWell(
-        onTap: () => context.push('/storage-analysis'),
+        onTap: () => context.push('/files'),
         child: Padding(
           padding: const EdgeInsets.all(16.0),
           child: Column(
@@ -171,6 +173,70 @@ class HomeScreen extends ConsumerWidget {
   );
 }
 
+  Widget _buildDownloadsCard(BuildContext context) {
+    return Card(
+      elevation: 0,
+      color: Theme.of(context)
+          .colorScheme
+          .surfaceContainerHighest
+          .withValues(alpha: 0.5),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: () {
+          context.push('/category', extra: {
+            'isDownloads': true,
+            'label': 'Downloads',
+          });
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 14.0),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.blue.withValues(alpha: 0.15),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(
+                  Icons.download_rounded,
+                  color: Colors.blue,
+                  size: 26,
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Downloads',
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.bold,
+                          ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'View downloaded files & media',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color:
+                                Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(
+                Icons.chevron_right,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildQuickAccess(BuildContext context, WidgetRef ref) {
     return GridView.count(
       shrinkWrap: true,
@@ -179,6 +245,17 @@ class HomeScreen extends ConsumerWidget {
       mainAxisSpacing: 16,
       crossAxisSpacing: 16,
       children: [
+        _QuickAccessItem(
+          icon: Icons.download_rounded,
+          label: 'Downloads',
+          color: Colors.blue,
+          onTap: () {
+            context.push('/category', extra: {
+              'isDownloads': true,
+              'label': 'Downloads',
+            });
+          },
+        ),
         _QuickAccessItem(
           icon: Icons.image,
           label: 'Images',
@@ -215,7 +292,7 @@ class HomeScreen extends ConsumerWidget {
         _QuickAccessItem(
           icon: Icons.description,
           label: 'Docs',
-          color: Colors.blue,
+          color: Colors.indigo,
           onTap: () {
             context.push('/category', extra: {
               'fileType': FileType.document,
@@ -246,16 +323,10 @@ class HomeScreen extends ConsumerWidget {
           },
         ),
         _QuickAccessItem(
-          icon: Icons.folder,
-          label: 'Files',
-          color: Colors.teal,
-          onTap: () => context.go('/files'),
-        ),
-        _QuickAccessItem(
           icon: Icons.more_horiz,
           label: 'More',
           color: Colors.grey,
-          onTap: () => context.go('/library'),
+          onTap: () => context.push('/library'),
         ),
       ],
     );
