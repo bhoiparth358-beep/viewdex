@@ -2,7 +2,7 @@ name: Build Viewdex APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ testing/office-viewers-2026-10-16 ]
   pull_request:
     branches: [ main, master ]
   workflow_dispatch: # Allows manual build trigger from GitHub website anytime
