@@ -505,10 +505,12 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
 
     walkRecords(0, pptStream.length, null);
 
-    // Prefer SlideListWithText if it contains text; supplement/fallback to SlideContainers
-    final chosen = docSlides.any((s) => !s.isEmpty)
-        ? docSlides
-        : containerSlides;
+    // Prefer whichever extraction captures more non-empty slides
+    final docNonEmpty = docSlides.where((s) => !s.isEmpty).length;
+    final containerNonEmpty = containerSlides.where((s) => !s.isEmpty).length;
+    final chosen = containerNonEmpty > docNonEmpty
+        ? containerSlides
+        : (docNonEmpty > 0 ? docSlides : containerSlides);
 
     final List<SlideData> result = [];
     for (int i = 0; i < chosen.length; i++) {
@@ -540,10 +542,10 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
               .allMatches(relsXml);
       for (final rm in relMatches) {
         final attrs = rm.group(1) ?? '';
-        final idMatch = RegExp(r"""Id=["']([^"']*)["']""", caseSensitive: false)
+        final idMatch = RegExp(r"""\bId=["']([^"']*)["']""", caseSensitive: false)
             .firstMatch(attrs);
         final targetMatch =
-            RegExp(r"""Target=["']([^"']*)["']""", caseSensitive: false)
+            RegExp(r"""\bTarget=["']([^"']*)["']""", caseSensitive: false)
                 .firstMatch(attrs);
         if (idMatch != null && targetMatch != null) {
           String target = targetMatch.group(1)!.replaceAll('\\', '/');
@@ -566,14 +568,19 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
 
     if (presentationXml != null) {
       final sldIdMatches =
-          RegExp(r'<p:sldId\b([^>]*)/?>', caseSensitive: false)
+          RegExp(r'<(?:[a-z0-9_]+:)?sldId\b([^>]*)/?>', caseSensitive: false)
               .allMatches(presentationXml);
       for (final sm in sldIdMatches) {
         final attrs = sm.group(1) ?? '';
+        // Prefer r:id explicitly because OOXML puts numeric id="256" before r:id="rId2"
         final rIdMatch = RegExp(
-          r"""(?:r:id|id)=["']([^"']*)["']""",
-          caseSensitive: false,
-        ).firstMatch(attrs);
+              r"""\b[a-z0-9_]+:id=["']([^"']*)["']""",
+              caseSensitive: false,
+            ).firstMatch(attrs) ??
+            RegExp(
+              r"""\bid=["']([^"']*)["']""",
+              caseSensitive: false,
+            ).firstMatch(attrs);
         if (rIdMatch != null) {
           final rId = rIdMatch.group(1)!;
           if (rels.containsKey(rId)) {
@@ -1855,10 +1862,11 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
   }
 
   Widget? _buildBottomNav() {
-    if (_slides.isEmpty) return null;
+    if (_slides.length <= 1) return null;
 
     final canGoBack = _currentSlideIndex > 0;
     final canGoForward = _currentSlideIndex < _slides.length - 1;
+    final maxSlide = (_slides.length - 1).toDouble();
 
     return Container(
       decoration: const BoxDecoration(
@@ -1869,55 +1877,68 @@ class _PptxViewerScreenState extends State<PptxViewerScreen> {
         top: false,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              IconButton(
-                icon: const Icon(Icons.arrow_back_ios_new_rounded,
-                    size: 18, color: Colors.white70),
-                tooltip: 'Previous slide',
-                onPressed:
-                    canGoBack ? () => _goToSlide(_currentSlideIndex - 1) : null,
-              ),
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: SliderTheme(
-                    data: SliderTheme.of(context).copyWith(
-                      thumbShape:
-                          const RoundSliderThumbShape(enabledThumbRadius: 6),
-                      trackHeight: 3,
-                      activeTrackColor: Colors.orange.shade700,
-                      inactiveTrackColor: Colors.white24,
-                      thumbColor: Colors.orange.shade700,
-                    ),
-                    child: Slider(
-                      value: _currentSlideIndex.toDouble(),
-                      min: 0,
-                      max: _slides.length > 1
-                          ? (_slides.length - 1).toDouble()
-                          : 1.0,
-                      divisions:
-                          _slides.length > 1 ? _slides.length - 1 : null,
-                      label: 'Slide ${_currentSlideIndex + 1}',
-                      onChanged: _slides.length > 1
-                          ? (val) {
-                              _goToSlide(val.round());
-                            }
-                          : null,
+          // Explicit height prevents Flutter's Slider.computeDryLayout from
+          // expanding to fill Scaffold's full maxHeight constraint.
+          child: SizedBox(
+            height: 44,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                IconButton(
+                  icon: Icon(
+                    Icons.arrow_back_ios_new_rounded,
+                    size: 18,
+                    color: canGoBack ? Colors.white70 : Colors.white24,
+                  ),
+                  tooltip: 'Previous slide',
+                  onPressed: canGoBack
+                      ? () => _goToSlide(_currentSlideIndex - 1)
+                      : null,
+                ),
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: SizedBox(
+                      height: 44,
+                      child: SliderTheme(
+                        data: SliderTheme.of(context).copyWith(
+                          thumbShape: const RoundSliderThumbShape(
+                            enabledThumbRadius: 6,
+                          ),
+                          trackHeight: 3,
+                          activeTrackColor: Colors.orange.shade700,
+                          inactiveTrackColor: Colors.white24,
+                          thumbColor: Colors.orange.shade700,
+                        ),
+                        child: Slider(
+                          value: _currentSlideIndex
+                              .toDouble()
+                              .clamp(0.0, maxSlide),
+                          min: 0,
+                          max: maxSlide,
+                          divisions: _slides.length - 1,
+                          label: 'Slide ${_currentSlideIndex + 1}',
+                          onChanged: (val) {
+                            _goToSlide(val.round());
+                          },
+                        ),
+                      ),
                     ),
                   ),
                 ),
-              ),
-              IconButton(
-                icon: const Icon(Icons.arrow_forward_ios_rounded,
-                    size: 18, color: Colors.white70),
-                tooltip: 'Next slide',
-                onPressed: canGoForward
-                    ? () => _goToSlide(_currentSlideIndex + 1)
-                    : null,
-              ),
-            ],
+                IconButton(
+                  icon: Icon(
+                    Icons.arrow_forward_ios_rounded,
+                    size: 18,
+                    color: canGoForward ? Colors.white70 : Colors.white24,
+                  ),
+                  tooltip: 'Next slide',
+                  onPressed: canGoForward
+                      ? () => _goToSlide(_currentSlideIndex + 1)
+                      : null,
+                ),
+              ],
+            ),
           ),
         ),
       ),

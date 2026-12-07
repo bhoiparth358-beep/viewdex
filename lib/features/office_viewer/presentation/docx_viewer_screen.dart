@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:archive/archive.dart';
 import 'package:flutter/material.dart';
@@ -92,6 +93,7 @@ class DocxViewerScreen extends StatefulWidget {
 class _DocxViewerScreenState extends State<DocxViewerScreen> {
   bool _isLoading = true;
   String? _errorMessage;
+  String? _formatNotice;
   List<DocxPage> _pages = [];
   double _baseFontSize = 15.0;
 
@@ -132,6 +134,7 @@ class _DocxViewerScreenState extends State<DocxViewerScreen> {
     setState(() {
       _isLoading = true;
       _errorMessage = null;
+      _formatNotice = null;
       _pages = [];
     });
 
@@ -146,36 +149,122 @@ class _DocxViewerScreenState extends State<DocxViewerScreen> {
       }
 
       final bytes = await file.readAsBytes();
-      if (bytes.length < 4 ||
-          bytes[0] != 0x50 ||
-          bytes[1] != 0x4B ||
-          bytes[2] != 0x03 ||
-          bytes[3] != 0x04) {
+      if (bytes.isEmpty) {
         setState(() {
-          _errorMessage =
-              'This is not a valid modern Word (.docx) document. Legacy binary .doc files must be opened in an external Office app.';
+          _pages = [const DocxPage(pageNumber: 1, elements: [])];
           _isLoading = false;
         });
         return;
       }
 
-      final archive = ZipDecoder().decodeBytes(bytes);
-      final documentFile = archive.findFile('word/document.xml');
+      // 1. Modern OOXML (.docx) ZIP package
+      if (bytes.length >= 4 &&
+          bytes[0] == 0x50 &&
+          bytes[1] == 0x4B &&
+          bytes[2] == 0x03 &&
+          bytes[3] == 0x04) {
+        final archive = ZipDecoder().decodeBytes(bytes);
+        final documentFile = archive.findFile('word/document.xml');
 
-      if (documentFile == null) {
+        if (documentFile == null) {
+          setState(() {
+            _errorMessage =
+                'Invalid DOCX structure: word/document.xml is missing from the package.';
+            _isLoading = false;
+          });
+          return;
+        }
+
+        final xmlString = utf8.decode(
+          documentFile.content as List<int>,
+          allowMalformed: true,
+        );
+        final pages = _parseAndPaginateDocx(xmlString);
+
         setState(() {
-          _errorMessage =
-              'Invalid DOCX structure: word/document.xml is missing from the package.';
+          _pages = pages;
           _isLoading = false;
         });
         return;
       }
 
-      final xmlString = String.fromCharCodes(documentFile.content as List<int>);
-      final pages = _parseAndPaginateDocx(xmlString);
+      // 2. Rich Text Format (.rtf)
+      final headPreview = utf8
+          .decode(
+            bytes.length > 1024 ? bytes.sublist(0, 1024) : bytes,
+            allowMalformed: true,
+          )
+          .trimLeft();
+      if (headPreview.startsWith(r'{\rtf')) {
+        final rtfText = latin1.decode(bytes, allowInvalid: true);
+        final elements = _parseRtfElements(rtfText);
+        setState(() {
+          _formatNotice = 'Rich Text (.rtf) document preview';
+          _pages = _paginateElements(elements);
+          _isLoading = false;
+        });
+        return;
+      }
+
+      // 3. HTML / XML-disguised .doc exports
+      final headLower = headPreview.toLowerCase();
+      if (headLower.startsWith('<!doctype html') ||
+          headLower.startsWith('<html') ||
+          headLower.contains('<body')) {
+        final htmlString = utf8.decode(bytes, allowMalformed: true);
+        final elements = _parseHtmlElements(htmlString);
+        setState(() {
+          _formatNotice = 'Web-formatted Word document preview';
+          _pages = _paginateElements(elements);
+          _isLoading = false;
+        });
+        return;
+      }
+
+      // 4. Legacy binary OLE2 (.doc)
+      final isOle2 = bytes.length >= 8 &&
+          bytes[0] == 0xD0 &&
+          bytes[1] == 0xCF &&
+          bytes[2] == 0x11 &&
+          bytes[3] == 0xE0 &&
+          bytes[4] == 0xA1 &&
+          bytes[5] == 0xB1 &&
+          bytes[6] == 0x1A &&
+          bytes[7] == 0xE1;
+      if (isOle2) {
+        final elements = _extractLegacyDocElements(bytes);
+        if (elements.isEmpty) {
+          setState(() {
+            _errorMessage =
+                'This legacy binary .doc file is encrypted or uses an unsupported layout. You can try opening it in another Office app.';
+            _isLoading = false;
+          });
+          return;
+        }
+        setState(() {
+          _formatNotice =
+              'Legacy .doc preview — complex formatting or images may not appear.';
+          _pages = _paginateElements(elements);
+          _isLoading = false;
+        });
+        return;
+      }
+
+      // 5. Plain UTF-8 text disguised as .doc
+      if (_isMostlyReadableText(bytes)) {
+        final text = utf8.decode(bytes, allowMalformed: true);
+        final elements = _paragraphsFromPlainText(text);
+        setState(() {
+          _formatNotice = 'Plain text document preview';
+          _pages = _paginateElements(elements);
+          _isLoading = false;
+        });
+        return;
+      }
 
       setState(() {
-        _pages = pages;
+        _errorMessage =
+            'This file format cannot be rendered in the built-in Word viewer.';
         _isLoading = false;
       });
     } catch (e) {
@@ -215,6 +304,14 @@ class _DocxViewerScreenState extends State<DocxViewerScreen> {
       }
     }
 
+    if (rawElements.isEmpty) {
+      return [const DocxPage(pageNumber: 1, elements: [])];
+    }
+
+    return _paginateElements(rawElements);
+  }
+
+  List<DocxPage> _paginateElements(List<DocxElement> rawElements) {
     if (rawElements.isEmpty) {
       return [const DocxPage(pageNumber: 1, elements: [])];
     }
@@ -271,6 +368,265 @@ class _DocxViewerScreenState extends State<DocxViewerScreen> {
     }
 
     return pages.isEmpty ? [const DocxPage(pageNumber: 1, elements: [])] : pages;
+  }
+
+  List<DocxElement> _paragraphsFromPlainText(String text) {
+    final normalized = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+    final lines = normalized.split('\n');
+    final elements = <DocxElement>[];
+    for (final line in lines) {
+      final trimmed = line.trimRight();
+      if (trimmed.isEmpty) continue;
+      elements.add(
+        DocxParagraphElement(
+          DocxParagraph(runs: [DocxRun(text: trimmed)]),
+        ),
+      );
+    }
+    return elements;
+  }
+
+  List<DocxElement> _parseRtfElements(String rtf) {
+    const skipDestinations = {
+      'fonttbl',
+      'colortbl',
+      'stylesheet',
+      'info',
+      'pict',
+      'object',
+      'header',
+      'footer',
+      'headerl',
+      'headerr',
+      'headerf',
+      'footerl',
+      'footerr',
+      'footerf',
+      'footnote',
+      'fldinst',
+      'xmlopen',
+      'datastore',
+      'themedata',
+      'colorschememapping',
+      'latentstyles',
+    };
+
+    final out = StringBuffer();
+    final groupIgnorable = <bool>[false];
+    int i = 0;
+
+    while (i < rtf.length) {
+      final ch = rtf[i];
+      if (ch == '{') {
+        final parentIgnored = groupIgnorable.last;
+        groupIgnorable.add(parentIgnored);
+        i++;
+      } else if (ch == '}') {
+        if (groupIgnorable.length > 1) {
+          groupIgnorable.removeLast();
+        }
+        i++;
+      } else if (ch == r'\') {
+        i++;
+        if (i >= rtf.length) break;
+        final next = rtf[i];
+        if (next == r'\' || next == '{' || next == '}') {
+          if (!groupIgnorable.last) out.write(next);
+          i++;
+        } else if (next == "'") {
+          // Hex encoded byte \'hh
+          if (i + 2 < rtf.length) {
+            final hex = rtf.substring(i + 1, i + 3);
+            final code = int.tryParse(hex, radix: 16);
+            if (code != null && !groupIgnorable.last) {
+              out.writeCharCode(code);
+            }
+            i += 3;
+          } else {
+            i++;
+          }
+        } else if (next == '*') {
+          groupIgnorable[groupIgnorable.length - 1] = true;
+          i++;
+        } else if (next == '~') {
+          if (!groupIgnorable.last) out.write(' ');
+          i++;
+        } else if (next == '-' || next == '_') {
+          if (!groupIgnorable.last) out.write('-');
+          i++;
+        } else {
+          final wordStart = i;
+          while (i < rtf.length &&
+              ((rtf.codeUnitAt(i) >= 65 && rtf.codeUnitAt(i) <= 90) ||
+                  (rtf.codeUnitAt(i) >= 97 && rtf.codeUnitAt(i) <= 122))) {
+            i++;
+          }
+          final word = rtf.substring(wordStart, i);
+
+          int? param;
+          if (i < rtf.length &&
+              (rtf[i] == '-' ||
+                  (rtf.codeUnitAt(i) >= 48 && rtf.codeUnitAt(i) <= 57))) {
+            final paramStart = i;
+            if (rtf[i] == '-') i++;
+            while (i < rtf.length &&
+                rtf.codeUnitAt(i) >= 48 &&
+                rtf.codeUnitAt(i) <= 57) {
+              i++;
+            }
+            param = int.tryParse(rtf.substring(paramStart, i));
+          }
+          if (i < rtf.length && rtf[i] == ' ') {
+            i++;
+          }
+
+          if (skipDestinations.contains(word)) {
+            groupIgnorable[groupIgnorable.length - 1] = true;
+          } else if (!groupIgnorable.last) {
+            if (word == 'par' || word == 'line') {
+              out.write('\n');
+            } else if (word == 'tab') {
+              out.write('\t');
+            } else if (word == 'u' && param != null) {
+              final codeUnit = param < 0 ? param + 65536 : param;
+              out.writeCharCode(codeUnit);
+              // Skip the single ASCII fallback character after \uN
+              if (i < rtf.length && rtf[i] != '{' && rtf[i] != '}') {
+                i++;
+              }
+            }
+          }
+        }
+      } else if (ch == '\r' || ch == '\n') {
+        i++;
+      } else {
+        if (!groupIgnorable.last) out.write(ch);
+        i++;
+      }
+    }
+
+    return _paragraphsFromPlainText(out.toString());
+  }
+
+  List<DocxElement> _parseHtmlElements(String html) {
+    var cleaned = html
+        .replaceAll(RegExp(r'<style[^>]*>.*?</style>', dotAll: true, caseSensitive: false), '')
+        .replaceAll(RegExp(r'<script[^>]*>.*?</script>', dotAll: true, caseSensitive: false), '')
+        .replaceAll(RegExp(r'<(?:br|/p|/div|/li|/tr|/h[1-6])\b[^>]*>', caseSensitive: false), '\n')
+        .replaceAll(RegExp(r'<[^>]*>'), '');
+    cleaned = _cleanXmlText(cleaned);
+    return _paragraphsFromPlainText(cleaned);
+  }
+
+  List<DocxElement> _extractLegacyDocElements(Uint8List bytes) {
+    final segments = <String>[];
+
+    // Scan UTF-16LE runs (used by Word 97-2003 for Unicode documents)
+    final utf16Buf = StringBuffer();
+    for (int i = 0; i + 1 < bytes.length; i += 2) {
+      final code = bytes[i] | (bytes[i + 1] << 8);
+      if (_isAcceptableDocChar(code)) {
+        utf16Buf.writeCharCode(code == 0x0D || code == 0x0B ? 0x0A : code);
+      } else {
+        if (utf16Buf.length >= 24) {
+          final candidate = utf16Buf.toString().trim();
+          if (_looksLikeMeaningfulSentence(candidate)) {
+            segments.add(candidate);
+          }
+        }
+        utf16Buf.clear();
+      }
+    }
+    if (utf16Buf.length >= 24) {
+      final candidate = utf16Buf.toString().trim();
+      if (_looksLikeMeaningfulSentence(candidate)) {
+        segments.add(candidate);
+      }
+    }
+
+    // Fallback: scan single-byte ASCII/Windows-1252 runs if few UTF-16LE runs found
+    if (segments.isEmpty) {
+      final asciiBuf = StringBuffer();
+      for (final b in bytes) {
+        if ((b >= 0x20 && b <= 0x7E) || b == 0x09 || b == 0x0A || b == 0x0D) {
+          asciiBuf.writeCharCode(b == 0x0D ? 0x0A : b);
+        } else {
+          if (asciiBuf.length >= 24) {
+            final candidate = asciiBuf.toString().trim();
+            if (_looksLikeMeaningfulSentence(candidate)) {
+              segments.add(candidate);
+            }
+          }
+          asciiBuf.clear();
+        }
+      }
+      if (asciiBuf.length >= 24) {
+        final candidate = asciiBuf.toString().trim();
+        if (_looksLikeMeaningfulSentence(candidate)) {
+          segments.add(candidate);
+        }
+      }
+    }
+
+    // Filter out common OLE2 internal stream names
+    final noiseMarkers = RegExp(
+      r'^(?:Root Entry|WordDocument|1Table|0Table|SummaryInformation|DocumentSummaryInformation|CompObj|Microsoft Word)',
+      caseSensitive: false,
+    );
+
+    final elements = <DocxElement>[];
+    final seen = <String>{};
+    for (final seg in segments) {
+      for (final rawLine in seg.split('\n')) {
+        final line = rawLine.trim();
+        if (line.length < 2) continue;
+        if (noiseMarkers.hasMatch(line)) continue;
+        if (!seen.add(line)) continue;
+        elements.add(
+          DocxParagraphElement(
+            DocxParagraph(runs: [DocxRun(text: line)]),
+          ),
+        );
+      }
+    }
+    return elements;
+  }
+
+  static bool _isAcceptableDocChar(int code) {
+    if (code == 0x09 || code == 0x0A || code == 0x0B || code == 0x0D) {
+      return true;
+    }
+    if (code >= 0x20 && code <= 0x7E) return true;
+    // Common Latin extended, smart punctuation, Devanagari, CJK
+    if (code >= 0x00A0 && code <= 0x024F) return true;
+    if (code >= 0x0900 && code <= 0x097F) return true;
+    if (code >= 0x2000 && code <= 0x206F) return true;
+    return false;
+  }
+
+  static bool _looksLikeMeaningfulSentence(String text) {
+    int lettersOrDigits = 0;
+    for (final rune in text.runes) {
+      if ((rune >= 65 && rune <= 90) ||
+          (rune >= 97 && rune <= 122) ||
+          (rune >= 48 && rune <= 57) ||
+          (rune >= 0x0900 && rune <= 0x097F)) {
+        lettersOrDigits++;
+      }
+    }
+    return lettersOrDigits >= (text.length * 0.45) && text.contains(' ');
+  }
+
+  static bool _isMostlyReadableText(Uint8List bytes) {
+    if (bytes.isEmpty) return true;
+    int controlCount = 0;
+    final sample = bytes.length < 1024 ? bytes.length : 1024;
+    for (int i = 0; i < sample; i++) {
+      final b = bytes[i];
+      if (b == 0) return false;
+      if (b < 0x09 || (b > 0x0D && b < 0x20)) controlCount++;
+    }
+    return controlCount <= sample * 0.05;
   }
 
   /// Parses a single `<w:p>` paragraph with accurate run-level styling and clean text extraction.
@@ -641,7 +997,37 @@ class _DocxViewerScreenState extends State<DocxViewerScreen> {
           ? const Color(0xFF1E1E1E)
           : const Color(0xFFEFEFEF),
       appBar: _isSearchMode ? _buildSearchAppBar(theme) : _buildStandardAppBar(theme, fileName),
-      body: _buildBody(theme),
+      body: Column(
+        children: [
+          if (_formatNotice != null && !_isLoading && _errorMessage == null)
+            Material(
+              color: theme.colorScheme.secondaryContainer,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.info_outline,
+                      size: 16,
+                      color: theme.colorScheme.onSecondaryContainer,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _formatNotice!,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: theme.colorScheme.onSecondaryContainer,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          Expanded(child: _buildBody(theme)),
+        ],
+      ),
       bottomNavigationBar: _buildBottomBar(theme),
     );
   }
