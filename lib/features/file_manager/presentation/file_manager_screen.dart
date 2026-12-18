@@ -80,9 +80,10 @@ class _FileManagerScreenState extends ConsumerState<FileManagerScreen>
 
   PreferredSizeWidget _buildNormalAppBar(
       FileManagerState state, FileManagerNotifier notifier) {
-    final folderName = state.currentPath.isEmpty
-        ? 'Files'
-        : p.basename(state.currentPath);
+    final isRoot = state.currentPath.isEmpty ||
+        state.currentPath == '/storage/emulated/0' ||
+        state.pathHistory.isEmpty;
+    final folderName = isRoot ? 'Internal Storage' : p.basename(state.currentPath);
 
     return AppBar(
       title: Text(folderName),
@@ -91,7 +92,12 @@ class _FileManagerScreenState extends ConsumerState<FileManagerScreen>
               icon: const Icon(Icons.arrow_back),
               onPressed: () => notifier.goBack(),
             )
-          : null,
+          : (Navigator.canPop(context)
+              ? IconButton(
+                  icon: const Icon(Icons.arrow_back),
+                  onPressed: () => Navigator.pop(context),
+                )
+              : null),
       actions: [
         IconButton(
           icon: Icon(state.viewMode == ViewMode.list

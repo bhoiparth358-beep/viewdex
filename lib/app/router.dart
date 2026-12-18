@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../features/file_manager/domain/universal_file.dart';
-import '../shared/widgets/bottom_nav_shell.dart';
 import '../features/home/presentation/home_screen.dart';
 import '../features/home/presentation/storage_analysis_screen.dart';
 import '../features/home/presentation/category_files_screen.dart';
@@ -20,7 +19,6 @@ import '../features/office_viewer/presentation/xlsx_viewer_screen.dart';
 import '../features/office_viewer/presentation/pptx_viewer_screen.dart';
 
 final _rootNavigatorKey = GlobalKey<NavigatorState>();
-final _shellNavigatorKey = GlobalKey<NavigatorState>();
 
 class AppRouter {
   static GlobalKey<NavigatorState> get rootNavigatorKey => _rootNavigatorKey;
@@ -29,15 +27,9 @@ class AppRouter {
     navigatorKey: _rootNavigatorKey,
     initialLocation: '/',
     routes: [
-      ShellRoute(
-        navigatorKey: _shellNavigatorKey,
-        builder: (context, state, child) => BottomNavShell(child: child),
-        routes: [
-          GoRoute(path: '/', builder: (context, state) => const HomeScreen()),
-          GoRoute(path: '/files', builder: (context, state) => const FileManagerScreen()),
-          GoRoute(path: '/library', builder: (context, state) => const LibraryScreen()),
-        ],
-      ),
+      GoRoute(path: '/', builder: (context, state) => const HomeScreen()),
+      GoRoute(path: '/files', builder: (context, state) => const FileManagerScreen()),
+      GoRoute(path: '/library', builder: (context, state) => const LibraryScreen()),
       GoRoute(path: '/search', builder: (context, state) => const SearchScreen()),
       GoRoute(path: '/settings', builder: (context, state) => const SettingsScreen()),
       GoRoute(path: '/storage-analysis', builder: (context, state) => const StorageAnalysisScreen()),
@@ -46,8 +38,9 @@ class AppRouter {
         builder: (context, state) {
           final extra = state.extra as Map<String, dynamic>;
           return CategoryFilesScreen(
-            fileType: extra['fileType'] as FileType,
+            fileType: extra['fileType'] as FileType?,
             label: extra['label'] as String,
+            isDownloads: extra['isDownloads'] as bool? ?? false,
           );
         },
       ),

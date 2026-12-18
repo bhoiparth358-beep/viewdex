@@ -70,7 +70,9 @@ final themeModeProvider =
 });
 
 class ViewdexApp extends ConsumerStatefulWidget {
-  const ViewdexApp({super.key});
+  final String? initialFilePath;
+
+  const ViewdexApp({super.key, this.initialFilePath});
 
   @override
   ConsumerState<ViewdexApp> createState() => _ViewdexAppState();
@@ -79,39 +81,99 @@ class ViewdexApp extends ConsumerStatefulWidget {
 class _ViewdexAppState extends ConsumerState<ViewdexApp> {
   static const _fileChannel = MethodChannel('com.viewdex.app/file_open');
 
+  String? _lastOpenedPath;
+  DateTime? _lastOpenedAt;
+
   @override
   void initState() {
     super.initState();
     _fileChannel.setMethodCallHandler(_handleNativeFileMethod);
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      final cliPath = widget.initialFilePath;
+      if (cliPath != null && cliPath.isNotEmpty) {
+        _dispatchExternalFile(path: cliPath);
+      }
       _checkInitialFile();
     });
   }
 
   Future<void> _checkInitialFile() async {
     try {
-      final initialPath =
-          await _fileChannel.invokeMethod<String>('getInitialFile');
-      if (initialPath != null && initialPath.isNotEmpty) {
-        _openExternalFile(initialPath);
-      }
+      final result = await _fileChannel.invokeMethod<dynamic>('getInitialFile');
+      _handleNativePayload(result);
     } catch (_) {}
   }
 
   Future<dynamic> _handleNativeFileMethod(MethodCall call) async {
     if (call.method == 'onFileOpened') {
-      final path = call.arguments as String?;
+      _handleNativePayload(call.arguments);
+    }
+  }
+
+  void _handleNativePayload(dynamic payload) {
+    if (payload == null) return;
+    if (payload is String && payload.isNotEmpty) {
+      _dispatchExternalFile(path: payload);
+      return;
+    }
+    if (payload is Map) {
+      final path = payload['path'] as String?;
+      final mimeType = payload['mimeType'] as String?;
+      final error = payload['error'] as String?;
       if (path != null && path.isNotEmpty) {
-        _openExternalFile(path);
+        _dispatchExternalFile(path: path, mimeType: mimeType);
+      } else if (error != null && error.isNotEmpty) {
+        _showExternalErrorWhenReady(error);
       }
     }
   }
 
-  void _openExternalFile(String path) {
+  void _dispatchExternalFile({
+    required String path,
+    String? mimeType,
+    int attempt = 0,
+  }) {
+    if (!mounted) return;
     final context = AppRouter.rootNavigatorKey.currentContext;
-    if (context != null) {
-      FileOpenHandler.openFilePath(context, path);
+    if (context == null || !context.mounted) {
+      if (attempt < 20) {
+        Future<void>.delayed(const Duration(milliseconds: 50), () {
+          _dispatchExternalFile(
+            path: path,
+            mimeType: mimeType,
+            attempt: attempt + 1,
+          );
+        });
+      }
+      return;
     }
+
+    final now = DateTime.now();
+    if (_lastOpenedPath == path &&
+        _lastOpenedAt != null &&
+        now.difference(_lastOpenedAt!) < const Duration(milliseconds: 800)) {
+      return;
+    }
+    _lastOpenedPath = path;
+    _lastOpenedAt = now;
+
+    FileOpenHandler.openFilePath(context, path, mimeType: mimeType);
+  }
+
+  void _showExternalErrorWhenReady(String error, {int attempt = 0}) {
+    if (!mounted) return;
+    final context = AppRouter.rootNavigatorKey.currentContext;
+    if (context == null || !context.mounted) {
+      if (attempt < 20) {
+        Future<void>.delayed(const Duration(milliseconds: 50), () {
+          _showExternalErrorWhenReady(error, attempt: attempt + 1);
+        });
+      }
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Could not open file: $error')),
+    );
   }
 
   @override
