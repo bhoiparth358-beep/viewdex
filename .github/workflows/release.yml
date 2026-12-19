@@ -1,0 +1,143 @@
+name: Release Viewdex APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g., v1.0.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Sign & Publish GitHub Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Resolve Release Tag & Verify pubspec.yaml Version
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *)
+              echo "::error::Release tag '$TAG' must start with 'v' (e.g., v1.0.1)."
+              exit 1
+              ;;
+          esac
+          TAG_VERSION="${TAG#v}"
+          PUBSPEC_LINE="$(grep -E '^version:[[:space:]]*' pubspec.yaml | head -n 1)"
+          PUBSPEC_VERSION="$(echo "$PUBSPEC_LINE" | sed -E 's/^version:[[:space:]]*([^+[:space:]]+).*/\1/')"
+          if [ "$TAG_VERSION" != "$PUBSPEC_VERSION" ]; then
+            echo "::error::Tag version ($TAG_VERSION) does not match pubspec.yaml version ($PUBSPEC_VERSION)."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$PUBSPEC_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Validated release tag $TAG matching pubspec.yaml version $PUBSPEC_VERSION."
+
+      - name: Verify Release Signing Secrets Exist
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          MISSING=""
+          [ -z "$KEYSTORE_BASE64" ] && MISSING="$MISSING ANDROID_KEYSTORE_BASE64"
+          [ -z "$KEYSTORE_PASSWORD" ] && MISSING="$MISSING ANDROID_KEYSTORE_PASSWORD"
+          [ -z "$KEY_ALIAS" ] && MISSING="$MISSING ANDROID_KEY_ALIAS"
+          [ -z "$KEY_PASSWORD" ] && MISSING="$MISSING ANDROID_KEY_PASSWORD"
+          if [ -n "$MISSING" ]; then
+            echo "::error::Missing required GitHub Actions secrets:$MISSING"
+            echo "Never publish unsigned/debug-signed releases, or users cannot update existing installs."
+            exit 1
+          fi
+
+      - name: Set up Java JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.32.2'
+          channel: 'stable'
+          cache: true
+
+      - name: Get Dependencies
+        run: flutter pub get
+
+      - name: Verify Code (Analyze)
+        run: flutter analyze
+
+      - name: Run Unit & Updater Tests
+        run: flutter test test/unit_test.dart test/pptx_viewer_test.dart test/updater_test.dart
+
+      - name: Decode Release Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/viewdex-release.jks"
+
+      - name: Build Signed Universal & Split ABI APKs
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/viewdex-release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          flutter build apk --release -PrequireReleaseSigning=true
+          flutter build apk --release --split-per-abi -PrequireReleaseSigning=true
+
+      - name: Stage Release APKs & Generate SHA256SUMS.txt
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p release_assets
+          APK_DIR="build/app/outputs/flutter-apk"
+          cp "$APK_DIR/app-release.apk" "release_assets/Viewdex-${TAG}-universal.apk"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            SRC="$APK_DIR/app-${abi}-release.apk"
+            if [ -f "$SRC" ]; then
+              cp "$SRC" "release_assets/Viewdex-${TAG}-${abi}.apk"
+            fi
+          done
+          (cd release_assets && sha256sum *.apk > SHA256SUMS.txt)
+          echo "=== Release Assets ==="
+          ls -lh release_assets
+          echo "=== SHA256SUMS.txt ==="
+          cat release_assets/SHA256SUMS.txt
+
+      - name: Cleanup Keystore
+        if: always()
+        run: rm -f "${{ runner.temp }}/viewdex-release.jks"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Viewdex ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          make_latest: 'true'
+          files: |
+            release_assets/*.apk
+            release_assets/SHA256SUMS.txt

@@ -47,6 +47,10 @@ dependencies:
   # Local Storage
   shared_preferences: ^2.3.4
 
+  # In-App Updater (versions already resolved in pubspec.lock)
+  http: ^1.6.0
+  crypto: ^3.0.7
+
   # Material Design Icons (included with Flutter)
   cupertino_icons: ^1.0.8
 

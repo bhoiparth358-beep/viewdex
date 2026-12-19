@@ -1,6 +1,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- Required for checking GitHub Releases and downloading updates in release builds -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Required on Android 8+ to launch the system installer for downloaded APK updates -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <!-- Android 10 and below: classic storage permissions -->
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
@@ -155,6 +161,17 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
+        <!-- Dedicated FileProvider for verified in-app APK update installation -->
+        <provider
+            android:name=".UpdaterFileProvider"
+            android:authorities="${applicationId}.updater_provider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/updater_file_paths" />
+        </provider>
+
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data

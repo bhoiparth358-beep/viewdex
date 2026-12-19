@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../features/file_manager/presentation/file_open_handler.dart';
+import '../features/updater/presentation/update_dialog.dart';
+import '../features/updater/providers/updater_providers.dart';
 import 'router.dart';
 import 'theme/app_theme.dart';
 
@@ -83,6 +85,7 @@ class _ViewdexAppState extends ConsumerState<ViewdexApp> {
 
   String? _lastOpenedPath;
   DateTime? _lastOpenedAt;
+  bool _updateDialogVisible = false;
 
   @override
   void initState() {
@@ -94,6 +97,7 @@ class _ViewdexAppState extends ConsumerState<ViewdexApp> {
         _dispatchExternalFile(path: cliPath);
       }
       _checkInitialFile();
+      ref.read(updaterProvider.notifier).autoCheckIfDue();
     });
   }
 
@@ -180,6 +184,16 @@ class _ViewdexAppState extends ConsumerState<ViewdexApp> {
   Widget build(BuildContext context) {
     final themeMode = ref.watch(themeModeProvider);
 
+    ref.listen<UpdateState>(updaterProvider, (previous, next) {
+      if (next.promptPending && next.hasUpdate && !_updateDialogVisible) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || _updateDialogVisible) return;
+          ref.read(updaterProvider.notifier).consumePrompt();
+          _showUpdateDialogWhenReady();
+        });
+      }
+    });
+
     return MaterialApp.router(
       title: 'Viewdex',
       debugShowCheckedModeBanner: false,
@@ -188,5 +202,23 @@ class _ViewdexAppState extends ConsumerState<ViewdexApp> {
       themeMode: themeMode,
       routerConfig: AppRouter.router,
     );
+  }
+
+  void _showUpdateDialogWhenReady({int attempt = 0}) {
+    if (!mounted || _updateDialogVisible) return;
+    final context = AppRouter.rootNavigatorKey.currentContext;
+    if (context == null || !context.mounted) {
+      if (attempt < 20) {
+        Future<void>.delayed(const Duration(milliseconds: 100), () {
+          _showUpdateDialogWhenReady(attempt: attempt + 1);
+        });
+      }
+      return;
+    }
+
+    _updateDialogVisible = true;
+    UpdateDialog.show(context).whenComplete(() {
+      _updateDialogVisible = false;
+    });
   }
 }

@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 import '../../../app/app.dart';
+import '../../updater/presentation/update_dialog.dart';
+import '../../updater/providers/updater_providers.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
   const SettingsScreen({super.key});
@@ -84,6 +86,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final themeMode = ref.watch(themeModeProvider);
+    final updateState = ref.watch(updaterProvider);
+    final updateNotifier = ref.read(updaterProvider.notifier);
 
     return Scaffold(
       appBar: AppBar(
@@ -160,15 +164,109 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           ),
           const Divider(),
+          _buildSectionHeader(context, 'Updates'),
+          ListTile(
+            leading: const Icon(Icons.system_update_rounded),
+            title: const Text('Check for Updates'),
+            subtitle: Text(_buildUpdateSubtitle(updateState)),
+            trailing: updateState.status == UpdateStatus.checking
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : (updateState.hasUpdate
+                    ? const Icon(Icons.download_for_offline_rounded)
+                    : const Icon(Icons.refresh)),
+            onTap: () => _handleCheckForUpdates(updateState, updateNotifier),
+          ),
+          SwitchListTile(
+            secondary: const Icon(Icons.autorenew_rounded),
+            title: const Text('Auto-check for updates'),
+            subtitle: const Text('Check silently once a day on startup'),
+            value: updateState.autoCheckEnabled,
+            onChanged: (enabled) => updateNotifier.setAutoCheckEnabled(enabled),
+          ),
+          const Divider(),
           _buildSectionHeader(context, 'About'),
-          const ListTile(
-            leading: Icon(Icons.info_outline),
-            title: Text('Viewdex'),
-            subtitle: Text('Universal File Viewer • Version 1.0.0'),
+          ListTile(
+            leading: const Icon(Icons.info_outline),
+            title: const Text('Viewdex'),
+            subtitle: Text(
+              updateState.currentVersion != null
+                  ? 'Universal File Viewer • Version ${updateState.currentVersion!.displayName}'
+                  : 'Universal File Viewer',
+            ),
           ),
         ],
       ),
     );
+  }
+
+  String _buildUpdateSubtitle(UpdateState state) {
+    switch (state.status) {
+      case UpdateStatus.checking:
+        return 'Checking GitHub Releases...';
+      case UpdateStatus.upToDate:
+        return 'You are on the latest version';
+      case UpdateStatus.available:
+        return 'Update ${state.availableRelease?.tagName ?? ''} available — tap to download';
+      case UpdateStatus.downloading:
+        final pct = state.downloadProgress != null
+            ? ' (${(state.downloadProgress! * 100).toStringAsFixed(0)}%)'
+            : '';
+        return 'Downloading update$pct...';
+      case UpdateStatus.verifying:
+        return 'Verifying update integrity...';
+      case UpdateStatus.readyToInstall:
+        return 'Update downloaded — tap to install';
+      case UpdateStatus.permissionRequired:
+        return 'Permission required to install update';
+      case UpdateStatus.error:
+        return state.errorMessage ?? 'Could not check for updates';
+      case UpdateStatus.idle:
+        if (state.lastCheckedAt != null) {
+          return 'Tap to check • Last checked ${_formatRelativeTime(state.lastCheckedAt!)}';
+        }
+        return 'Check GitHub Releases for a newer version';
+    }
+  }
+
+  String _formatRelativeTime(DateTime timestamp) {
+    final diff = DateTime.now().difference(timestamp);
+    if (diff.inMinutes < 1) return 'just now';
+    if (diff.inHours < 1) return '${diff.inMinutes}m ago';
+    if (diff.inDays < 1) return '${diff.inHours}h ago';
+    return '${diff.inDays}d ago';
+  }
+
+  Future<void> _handleCheckForUpdates(
+    UpdateState currentState,
+    UpdaterNotifier notifier,
+  ) async {
+    if (currentState.hasUpdate) {
+      if (mounted) {
+        await UpdateDialog.show(context);
+      }
+      return;
+    }
+
+    await notifier.checkForUpdates(manual: true);
+    if (!mounted) return;
+
+    final updated = ref.read(updaterProvider);
+    if (updated.hasUpdate) {
+      await UpdateDialog.show(context);
+    } else if (updated.status == UpdateStatus.upToDate) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Viewdex is up to date.')),
+      );
+    } else if (updated.status == UpdateStatus.error &&
+        updated.errorMessage != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(updated.errorMessage!)),
+      );
+    }
   }
 
   Widget _buildSectionHeader(BuildContext context, String title) {

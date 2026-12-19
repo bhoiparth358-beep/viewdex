@@ -1,6 +1,9 @@
 package com.viewdex.app
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -9,18 +12,22 @@ import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
     private val STORAGE_CHANNEL = "com.viewdex.app/storage"
     private val FILE_OPEN_CHANNEL = "com.viewdex.app/file_open"
+    private val UPDATER_CHANNEL = "com.viewdex.app/updater"
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -364,6 +371,200 @@ class MainActivity : FlutterActivity() {
                 }
                 else -> result.notImplemented()
             }
+        }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, UPDATER_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getAppVersion" -> {
+                    try {
+                        val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            packageManager.getPackageInfo(
+                                packageName,
+                                PackageManager.PackageInfoFlags.of(0)
+                            )
+                        } else {
+                            @Suppress("DEPRECATION")
+                            packageManager.getPackageInfo(packageName, 0)
+                        }
+                        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            pkgInfo.longVersionCode
+                        } else {
+                            @Suppress("DEPRECATION")
+                            pkgInfo.versionCode.toLong()
+                        }
+                        result.success(
+                            mapOf(
+                                "versionName" to (pkgInfo.versionName ?: "0.0.0"),
+                                "versionCode" to versionCode
+                            )
+                        )
+                    } catch (e: Exception) {
+                        result.error("VERSION_ERROR", e.message, null)
+                    }
+                }
+
+                "getSupportedAbis" -> {
+                    result.success(Build.SUPPORTED_ABIS.toList())
+                }
+
+                "canInstallPackages" -> {
+                    val allowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        packageManager.canRequestPackageInstalls()
+                    } else {
+                        true
+                    }
+                    result.success(allowed)
+                }
+
+                "openInstallPermissionSettings" -> {
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            val intent = Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:$packageName")
+                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(intent)
+                        }
+                        result.success(true)
+                    } catch (_: ActivityNotFoundException) {
+                        try {
+                            val fallback = Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:$packageName")
+                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(fallback)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("SETTINGS_ERROR", e.message, null)
+                        }
+                    } catch (e: Exception) {
+                        result.error("SETTINGS_ERROR", e.message, null)
+                    }
+                }
+
+                "installApk" -> {
+                    val apkPath = call.argument<String>("path")
+                    if (apkPath.isNullOrBlank()) {
+                        result.error("INVALID_PATH", "APK path is required.", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        val updatesDir = File(cacheDir, "updates").canonicalFile
+                        val apkFile = File(apkPath).canonicalFile
+                        val expectedPrefix = updatesDir.path + File.separator
+                        if (!apkFile.path.startsWith(expectedPrefix)) {
+                            result.error(
+                                "INVALID_PATH",
+                                "APK must reside inside the app updates cache directory.",
+                                null
+                            )
+                            return@setMethodCallHandler
+                        }
+                        if (!apkFile.exists() || !apkFile.isFile) {
+                            result.error("FILE_NOT_FOUND", "Downloaded APK file was not found.", null)
+                            return@setMethodCallHandler
+                        }
+                        if (!apkFile.name.lowercase().endsWith(".apk")) {
+                            result.error("INVALID_FILE", "File is not an APK.", null)
+                            return@setMethodCallHandler
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                            !packageManager.canRequestPackageInstalls()
+                        ) {
+                            result.error(
+                                "PERMISSION_REQUIRED",
+                                "Permission to install unknown apps is required.",
+                                null
+                            )
+                            return@setMethodCallHandler
+                        }
+                        val verificationError = verifyApkIdentityAndSignature(apkFile)
+                        if (verificationError != null) {
+                            result.error("INVALID_APK", verificationError, null)
+                            return@setMethodCallHandler
+                        }
+                        val authority = "$packageName.updater_provider"
+                        val apkUri = FileProvider.getUriForFile(this, authority, apkFile)
+                        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(apkUri, "application/vnd.android.package-archive")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(installIntent)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("INSTALL_ERROR", e.message ?: "Failed to launch installer.", null)
+                    }
+                }
+
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun extractSigningDigests(pkgInfo: PackageInfo): Set<String> {
+        val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = pkgInfo.signingInfo ?: return emptySet()
+            if (signingInfo.hasMultipleSigners()) {
+                signingInfo.apkContentsSigners
+            } else {
+                signingInfo.signingCertificateHistory
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            pkgInfo.signatures
+        } ?: return emptySet()
+
+        val md = MessageDigest.getInstance("SHA-256")
+        return signatures.map { sig ->
+            md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+        }.toSet()
+    }
+
+    private fun verifyApkIdentityAndSignature(apkFile: File): String? {
+        return try {
+            val sigFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                @Suppress("DEPRECATION")
+                PackageManager.GET_SIGNATURES
+            }
+
+            val archiveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageArchiveInfo(
+                    apkFile.absolutePath,
+                    PackageManager.PackageInfoFlags.of(sigFlags.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageArchiveInfo(apkFile.absolutePath, sigFlags)
+            } ?: return "Downloaded file is not a valid Android APK."
+
+            if (archiveInfo.packageName != packageName) {
+                return "APK package ID does not match Viewdex."
+            }
+
+            val installedInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(
+                    packageName,
+                    PackageManager.PackageInfoFlags.of(sigFlags.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, sigFlags)
+            }
+
+            val installedDigests = extractSigningDigests(installedInfo)
+            val archiveDigests = extractSigningDigests(archiveInfo)
+            if (installedDigests.isEmpty() || archiveDigests.isEmpty()) {
+                return "Could not verify APK signing certificate."
+            }
+            if (installedDigests.intersect(archiveDigests).isEmpty()) {
+                return "APK signing certificate does not match the installed app."
+            }
+            null
+        } catch (e: Exception) {
+            e.message ?: "Failed to verify downloaded APK."
         }
     }
 }

@@ -2,10 +2,13 @@ name: Build Viewdex APK
 
 on:
   push:
-    branches: [ testing/office-viewers-2026-10-16 ]
+    branches: [ main, master ]
   pull_request:
     branches: [ main, master ]
   workflow_dispatch: # Allows manual build trigger from GitHub website anytime
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -36,11 +39,43 @@ jobs:
       - name: Verify Code (Analyze)
         run: flutter analyze
 
+      - name: Run Unit & Updater Tests
+        run: flutter test test/unit_test.dart test/pptx_viewer_test.dart test/updater_test.dart
+
+      - name: Decode Release Keystore (if configured on non-PR build)
+        id: signing
+        if: github.event_name != 'pull_request'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/viewdex-release.jks"
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "path=${{ runner.temp }}/viewdex-release.jks" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Notice: Release keystore secrets not set; building with debug signing."
+          fi
+
       - name: Build Universal Release APK
+        env:
+          KEYSTORE_PATH: ${{ steps.signing.outputs.path }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: flutter build apk --release
 
       - name: Build Split ABI APKs (arm64-v8a, armeabi-v7a, x86_64)
+        env:
+          KEYSTORE_PATH: ${{ steps.signing.outputs.path }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: flutter build apk --release --split-per-abi
+
+      - name: Cleanup Keystore
+        if: always()
+        run: rm -f "${{ runner.temp }}/viewdex-release.jks"
 
       - name: Upload Universal APK (Recommended for all phones)
         uses: actions/upload-artifact@v4
