@@ -17,19 +17,15 @@ import 'package:viewdex/features/updater/presentation/update_dialog.dart';
 import 'package:viewdex/features/updater/providers/updater_providers.dart';
 
 class _FakePlatformService implements UpdaterPlatformService {
-  final bool supported;
-  final AppVersion? version;
-  final List<String> abis;
-  bool canInstall;
+  final bool supported = true;
+  final AppVersion? version =
+      const AppVersion(major: 1, minor: 0, patch: 0, buildNumber: 1);
+  final List<String> abis = const ['arm64-v8a', 'armeabi-v7a'];
+  bool canInstall = true;
   String? installedPath;
   bool openedSettings = false;
 
-  _FakePlatformService({
-    this.supported = true,
-    this.version = const AppVersion(major: 1, minor: 0, patch: 0, buildNumber: 1),
-    this.abis = const ['arm64-v8a', 'armeabi-v7a'],
-    this.canInstall = true,
-  });
+  _FakePlatformService();
 
   @override
   bool get isSupported => supported;
