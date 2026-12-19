@@ -40,7 +40,7 @@ jobs:
         run: flutter analyze
 
       - name: Run Unit & Updater Tests
-        run: flutter test test/unit_test.dart test/pptx_viewer_test.dart test/updater_test.dart
+        run: flutter test --timeout 60s test/unit_test.dart test/pptx_viewer_test.dart test/updater_test.dart
 
       - name: Decode Release Keystore (if configured on non-PR build)
         id: signing

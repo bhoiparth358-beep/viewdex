@@ -424,7 +424,7 @@ void main() {
         preferences: prefs,
       );
 
-      await notifier.checkForUpdates(manual: true);
+      await tester.runAsync(() => notifier.checkForUpdates(manual: true));
 
       await tester.pumpWidget(
         ProviderScope(
